@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto'
 import { access, appendFile } from 'node:fs/promises'
 import { registerMessageNavigation } from './message-navigation-window'
 import { registerCodeReadingWindow } from './code-reading-window'
+import { registerExternalLinkNavigation } from './external-link-navigation'
 import { captureCodeReadSnapshots, getCodeReadSnapshot } from './code-reading'
 import { getConversationNavigation } from './workspace'
 import { app, BrowserWindow, dialog, ipcMain, Menu, net, powerSaveBlocker, shell, type Display, type NativeImage, type WebContents } from 'electron'
@@ -1094,6 +1095,7 @@ function createMainWindow(): void {
       preload: join(__dirname, '../preload/index.js'),
     },
   })
+  registerExternalLinkNavigation(window.webContents)
   mainWindow = window
   notificationManager.setMainWindow(window)
   const webContentsId = window.webContents.id
