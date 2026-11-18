@@ -22,6 +22,7 @@ import {
   loadSupportedDocuments,
   normalizeKnowledgeBaseRegistry,
   removeKnowledgeBase,
+  refreshKnowledgeBase,
   resolveUnpackedExecutablePath,
   resolveKnowledgeBaseSelection,
   searchKnowledgeBases,
@@ -77,9 +78,10 @@ describe('embedding model configuration', () => {
   })
 })
 describe('local knowledge base documents', () => {
-  it('loads only TXT and Markdown files while ignoring future formats', async () => {
+  it('loads TXT, Markdown and SRT files while ignoring unsupported formats', async () => {
     await mkdir(join(sourcePath, 'nested'))
     await Promise.all([
+      writeFile(join(sourcePath, 'subtitles.SrT'), '1\n00:00:01,000 --> 00:00:02,000\n字幕', 'utf8'),
       writeFile(join(sourcePath, 'notes.txt'), 'plain text', 'utf8'),
       writeFile(join(sourcePath, 'README.md'), '# Markdown', 'utf8'),
       writeFile(join(sourcePath, 'nested', 'UPPER.TXT'), 'upper case extension', 'utf8'),
@@ -96,8 +98,9 @@ describe('local knowledge base documents', () => {
       'README.md',
       'nested/UPPER.TXT',
       'notes.txt',
+      'subtitles.SrT',
     ].sort())
-    expect(totalBytes).toBe(Buffer.byteLength('plain text# Markdownupper case extension'))
+    expect(totalBytes).toBe(Buffer.byteLength('plain text# Markdownupper case extension1\n00:00:01,000 --> 00:00:02,000\n字幕'))
   })
 
   it('preserves relative paths and line ranges when chunking', () => {
@@ -377,5 +380,99 @@ describe('RAG knowledge bases', () => {
       .then(() => updateKnowledgeBase(knowledgeBase.id, { mode: 'rag', embeddingProvider: localProvider() }))
 
     expect(recovered.status).toBe('ready')
+  })
+})
+
+
+const subtitleFixture = '1\n00:00:01,200 --> 00:00:03,400\n<i>hello</i> world\nsecond line\n\n2\n00:00:04,000 --> 00:00:05,500\nnext caption'
+
+describe('SRT knowledge base integration', () => {
+  it('merges neighboring cues while preserving source lines and the full time range', async () => {
+    await writeFile(join(sourcePath, 'captions.srt'), subtitleFixture)
+    const { documents } = await loadSupportedDocuments(sourcePath)
+    const chunks = chunkDocument(documents[0], 100, 0)
+    expect(chunks).toEqual([{
+      relativePath: 'captions.srt', lineStart: 3, lineEnd: 8,
+      content: 'hello world\nsecond line\nnext caption', subtitleStartMs: 1200, subtitleEndMs: 5500,
+    }])
+    expect(chunkDocument(documents[0], 24, 0)).toEqual([
+      expect.objectContaining({ content: 'hello world\nsecond line', lineStart: 3, lineEnd: 4, subtitleStartMs: 1200, subtitleEndMs: 3400 }),
+      expect.objectContaining({ content: 'next caption', lineStart: 8, lineEnd: 8, subtitleStartMs: 4000, subtitleEndMs: 5500 }),
+    ])
+  })
+
+  it('bounds oversized cues and maps their fragments back to original lines', async () => {
+    await writeFile(join(sourcePath, 'long.srt'), '1\n00:00:01,000 --> 00:00:02,000\n' + 'a'.repeat(60) + '\n' + 'b'.repeat(60))
+    const { documents } = await loadSupportedDocuments(sourcePath)
+    const chunks = chunkDocument(documents[0], 30, 0)
+    expect(chunks.length).toBeGreaterThan(1)
+    expect(chunks.map((chunk) => chunk.content).join('')).toBe('a'.repeat(60) + 'b'.repeat(60))
+    for (const chunk of chunks) {
+      expect(chunk.content.length).toBeLessThanOrEqual(30)
+      expect(chunk).toMatchObject({ subtitleStartMs: 1000, subtitleEndMs: 2000 })
+      expect(chunk.lineStart).toBe(chunk.content.startsWith('a') ? 3 : 4)
+      expect(chunk.lineEnd).toBe(chunk.content.endsWith('a') ? 3 : 4)
+    }
+  })
+
+  it('searches cleaned multiline captions once per cue, not timestamps, indexes or tags', async () => {
+    await writeFile(join(sourcePath, 'captions.SrT'), subtitleFixture)
+    const knowledgeBase = await createKnowledgeBase({ directoryPath: sourcePath, mode: 'rg' })
+    expect(knowledgeBase.fileCount).toBe(1)
+    const results = await searchKnowledgeBases([knowledgeBase], 'hello world')
+    expect(results).toEqual([expect.objectContaining({
+      sourcePath: join(sourcePath, 'captions.SrT'), relativePath: 'captions.SrT',
+      content: 'hello world\nsecond line', lineStart: 3, lineEnd: 4,
+      subtitleStartMs: 1200, subtitleEndMs: 3400,
+    })])
+    for (const query of ['00:00:01', '<i>', '1', 'missing']) {
+      expect(await searchKnowledgeBases([knowledgeBase], query)).toEqual([])
+    }
+    expect(await searchKnowledgeBases([knowledgeBase], 'l', 1)).toHaveLength(1)
+    expect(await searchKnowledgeBases([knowledgeBase], 'second line')).toHaveLength(1)
+  })
+
+  it('searches UTF-16 subtitles in exact mode and observes cancellation', async () => {
+    await writeFile(join(sourcePath, 'captions.srt'), Buffer.from('\uFEFF' + subtitleFixture, 'utf16le'))
+    const knowledgeBase = await createKnowledgeBase({ directoryPath: sourcePath, mode: 'rg' })
+    expect(await searchKnowledgeBases([knowledgeBase], 'hello world')).toHaveLength(1)
+    const controller = new AbortController()
+    controller.abort()
+    await expect(searchKnowledgeBases([knowledgeBase], 'hello', 1, controller.signal)).rejects.toThrow('stopped')
+  })
+
+  it('indexes only subtitle text and returns persisted source/time metadata with RAG results', async () => {
+    await writeFile(join(sourcePath, 'captions.srt'), subtitleFixture)
+    const embed = vi.fn(async (texts: string[]) => texts.map(() => [1, 0]))
+    useFakeEmbeddingProvider(embed)
+    const knowledgeBase = await createKnowledgeBase({ directoryPath: sourcePath, mode: 'rag', embeddingProvider: localProvider() })
+    expect(embed.mock.calls[0][0]).toEqual(['hello world\nsecond line\nnext caption'])
+    const [result] = await searchKnowledgeBases([knowledgeBase], 'greeting')
+    expect(result).toMatchObject({
+      relativePath: 'captions.srt', lineStart: 3, lineEnd: 8,
+      content: 'hello world\nsecond line\nnext caption', subtitleStartMs: 1200, subtitleEndMs: 5500, score: 1,
+    })
+  })
+
+  it('adds newly supported subtitles to an existing RAG knowledge base on refresh', async () => {
+    await writeFile(join(sourcePath, 'notes.txt'), 'Original notes')
+    useFakeEmbeddingProvider(async (texts) => texts.map(() => [1, 0]))
+    const knowledgeBase = await createKnowledgeBase({ directoryPath: sourcePath, mode: 'rag', embeddingProvider: localProvider() })
+    await writeFile(join(sourcePath, 'captions.srt'), subtitleFixture)
+    const refreshed = await refreshKnowledgeBase(knowledgeBase.id)
+    expect(refreshed.fileCount).toBe(2)
+    expect((await searchKnowledgeBases([refreshed], 'hello')).some((result) => result.relativePath === 'captions.srt')).toBe(true)
+  })
+
+  it.each(['rg', 'rag'] as const)('reports malformed SRT by filename instead of silently omitting it in %s mode', async (mode) => {
+    await writeFile(join(sourcePath, 'broken.srt'), '1\nnot a timestamp\nText')
+    await expect(createKnowledgeBase({ directoryPath: sourcePath, mode, embeddingProvider: mode === 'rag' ? localProvider() : undefined }))
+      .rejects.toThrow('broken.srt: Invalid SRT timestamp at line 2')
+    expect((await listKnowledgeBases())[0]).toMatchObject({ status: 'error', error: 'broken.srt: Invalid SRT timestamp at line 2' })
+  })
+
+  it('keeps oversized SRT files subject to the existing file-size limit', async () => {
+    await writeFile(join(sourcePath, 'oversized.srt'), 'x'.repeat(2 * 1024 * 1024 + 1))
+    expect((await loadSupportedDocuments(sourcePath)).documents).toEqual([])
   })
 })
