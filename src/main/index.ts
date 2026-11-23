@@ -1,3 +1,6 @@
+import { RunCheckpoint, removeRunSnapshot, snapshotMessages } from './run-checkpoint'
+import { finishConversationRun, runCheckpointPath } from './workspace'
+import { abortable } from './abortable'
 import { modelReadinessIssue, modelReadinessMessage } from '../shared/model-readiness'
 import { recoverModelReferenceUpdate } from './model-reference-update'
 import type { ModelReferenceReplacements } from '../shared/model-deletion'
@@ -15,7 +18,6 @@ import { join } from 'node:path'
 import type {
   AgentLimitsConfig,
   AppConfig,
-  AssistantMessageBlock,
   CommandApprovalMemory,
   CommandApprovalRequest,
   CommandApprovalResponse,
@@ -112,7 +114,6 @@ import {
 } from './performance-trace'
 import {
   addMessage,
-  addModelRequestEvent,
   addMessageImmediately,
   addProjectFolder,
   createConversation,
@@ -146,7 +147,6 @@ import {
   setProjectSkillSelection,
   setProjectKnowledgeBaseSelection,
   updateConversationAgentMessages,
-  updateConversationTurn,
   taskRunJournalPath,
 } from './workspace'
 import { resolveCommandExecutionConfig } from './command-execution-config'
@@ -837,6 +837,13 @@ async function developProject(
   // The latest message is supplied directly to context reads below, so no
   // context-store write needs to delay the first model request.
 
+  const checkpointPath = runCheckpointPath(projectId, conversationId)
+  const checkpoint = new RunCheckpoint(checkpointPath, runId, userMessageId,
+    (error) => log.error('conversation.checkpoint.failed', { projectId, conversationId, error }))
+  const checkpointProgress = (update: DevelopmentProgressUpdate): void => {
+    checkpoint.update(update)
+    onProgress?.(update)
+  }
   let runStarted = false
   let runFinished = false
   try {
@@ -890,7 +897,7 @@ async function developProject(
         contextConfig,
         agentLimits,
         requestHistory,
-        onProgress,
+        checkpointProgress,
         (managed) => {
           const snapshot = buildContextDebugSnapshot(managed, contextConfig, randomUUID(), roundId, roundCount)
           rememberSnapshot(projectId, conversationId, snapshot, [...managed.messages, ...managed.warmMessages], managed.summaryArtifacts, managed.actions)
@@ -913,7 +920,11 @@ async function developProject(
           mcpProvider,
           todoProvider: createTodoToolProvider(journal, runId, taskId),
           dagProvider: createDagToolProvider(journal, runId, taskId),
-          onRunEvent: async (payload) => { await journal.append(runId, payload) },
+          onRunEvent: async (payload) => {
+            await checkpoint.flush()
+            await journal.append(runId, payload)
+          },
+          onCheckpoint: (messages, modelId) => checkpoint.saveContext(messages, modelId),
           hotLongTermContent: conversation.hotLongTermContent ?? '',
           onHotLongTermUpdated: async (content: string) => {
             project = await updateConversationHotLongTermContent(projectId, conversationId, content)
@@ -930,7 +941,14 @@ async function developProject(
         appConfig.networkAccessEnabled,
       )
     } finally {
-      await mcpProvider.close?.()
+      // Resource cleanup must not prevent persisting the turn or releasing the UI.
+      if (mcpProvider.close) {
+        const cleanup = new AbortController()
+        const timer = setTimeout(() => cleanup.abort(), 3000)
+        try { await abortable(Promise.resolve().then(() => mcpProvider.close!()), cleanup.signal) }
+        catch (error) { log.warn('mcp.close.failed', { projectId, conversationId, error }) }
+        finally { clearTimeout(timer) }
+      }
     }
     project = await saveConversationContext(
       projectId,
@@ -945,30 +963,6 @@ async function developProject(
     } catch (error) {
       log.warn('context.debug.persist.failed', error)
     }
-    let pendingBlocks: AssistantMessageBlock[] = []
-    const savePendingBlocks = async (): Promise<void> => {
-      if (pendingBlocks.length === 0) return
-      const messageBlocks = pendingBlocks
-      const content = messageBlocks
-        .filter((block) => block.type === 'content')
-        .map((block) => block.content)
-        .join('\n\n')
-      pendingBlocks = []
-      const assistantMessageId = randomUUID()
-      project = await addMessage(projectId, conversationId, 'assistant', content, messageBlocks, undefined, undefined, undefined, undefined, undefined, undefined, assistantMessageId, new Date(startedAt).toISOString())
-      await captureCodeReadSnapshots(project, conversationId, assistantMessageId, content)
-    }
-    for (const item of result.timeline) {
-      if (item.type === 'block') {
-        pendingBlocks.push(item.block)
-        continue
-      }
-      await savePendingBlocks()
-      project = item.type === 'compression'
-        ? await addMessage(projectId, conversationId, 'assistant', '', undefined, item.compression)
-        : await addModelRequestEvent(projectId, conversationId, item.event)
-    }
-    await savePendingBlocks()
     const turn: ConversationTurnRecord = {
       runId, taskId, continuedFromRunId,
       startedAt,
@@ -976,9 +970,21 @@ async function developProject(
       result: result.stopped ? 'stopped' : result.error ? (/timed out|timeout/i.test(result.error) ? 'timeout' : 'other') : 'normal',
       error: result.stopped ? undefined : result.error,
     }
-    project = await updateConversationTurn(projectId, conversationId, userMessageId, turn)
+    const finalSnapshot = {
+      version: 1 as const, runId, userMessageId, updatedAt: turn.endedAt!, revision: 0,
+      state: { timeline: result.timeline, streamingBlocks: [] },
+      messages: result.agentMessages, lastUsedModelId: result.lastUsedModelId,
+    }
+    await checkpoint.saveContext(result.agentMessages, result.lastUsedModelId)
+    await checkpoint.close()
+    project = await finishConversationRun(projectId, conversationId, finalSnapshot, turn)
+    runFinished = true
     await journal.append(runId, { type: 'run-finished', status: result.stopped ? 'stopped' : result.error ? 'failed' : 'normal', error: result.error })
     runFinished = true
+    await removeRunSnapshot(checkpointPath).catch((error) => log.warn('conversation.checkpoint.cleanup-failed', error))
+    for (const message of snapshotMessages(finalSnapshot)) {
+      if (message.content) await captureCodeReadSnapshots(project, conversationId, message.id, message.content)
+    }
     recordPerformanceTrace({
       traceId, scope: 'main', phase: 'develop-total', projectId, conversationId,
       durationMs: performance.now() - totalStartedAt,
@@ -1011,10 +1017,11 @@ async function developProject(
           .catch((journalError) => log.error('task-run.finish.write-failed', journalError))
       }
       try {
-        project = await updateConversationTurn(projectId, conversationId, userMessageId, {
+        await checkpoint.close().catch((checkpointError) => log.error('conversation.checkpoint.failed', checkpointError))
+        project = await finishConversationRun(projectId, conversationId, checkpoint.current(), {
           runId, taskId, continuedFromRunId, startedAt, endedAt: Date.now(),
           result: signal?.aborted ? 'stopped' : 'other', error: message,
-        })
+        }, true)
         onProjectUpdated?.(project)
       } catch (persistError) {
         log.error('task-run.turn.write-failed', persistError)
@@ -1676,6 +1683,7 @@ app.whenReady().then(async () => {
   ipcMain.handle('development:stop', (_event, projectId: string, conversationId: string) => {
     const controller = conversationControllers.get(conversationKey(projectId, conversationId))
     if (!controller) return false
+    log.debug('conversation.stop.requested', { projectId, conversationId })
     controller.abort()
     return true
   })

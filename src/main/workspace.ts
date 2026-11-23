@@ -1,3 +1,5 @@
+import { applyRunSnapshot, interruptedRunMessage, readRunSnapshot, removeRunSnapshot, type RunSnapshot } from './run-checkpoint'
+import { TaskRunJournal } from './task-run-journal'
 import { reconcileModelReferences, type ModelReferenceReplacements } from '../shared/model-deletion'
 import { getConfigPath, normalizeConfig, readConfig, serializeConfig } from './config'
 import { recoverModelReferenceUpdate, writeModelReferenceUpdate } from './model-reference-update'
@@ -145,6 +147,10 @@ function conversationPath(projectId: string, conversationId: string): string {
 /** Stored beside the conversation shard; IDs are encoded as data, never interpolated as paths. */
 export function taskRunJournalPath(projectId: string, conversationId: string): string {
   return `${conversationPath(projectId, conversationId)}.task-runs.jsonl`
+}
+
+export function runCheckpointPath(projectId: string, conversationId: string): string {
+  return conversationPath(projectId, conversationId) + '.running'
 }
 
 async function writeJson(path: string, value: unknown): Promise<void> {
@@ -392,6 +398,54 @@ async function hydrateConversationHistory(projectId: string, conversation: Conve
   try { await state.loading } finally { state.loading = undefined }
 }
 
+async function recoverInterruptedConversation(projectId: string, conversation: Conversation): Promise<void> {
+  const path = conversationPath(projectId, conversation.id)
+  const entries = historyStates.get(path)?.index.messages ?? conversation.messages
+  if (!entries.some((message) => message.turn?.result === 'processing')) return
+  try {
+    await hydrateConversationHistory(projectId, conversation)
+    const checkpointPath = runCheckpointPath(projectId, conversation.id)
+    const snapshot = await readRunSnapshot(checkpointPath)
+    const journal = await TaskRunJournal.open(taskRunJournalPath(projectId, conversation.id))
+    const interrupted = conversation.messages.filter((message) => message.turn?.result === 'processing')
+    for (const message of interrupted) {
+      const previous = message.turn!
+      const events = previous.runId ? journal.all().filter((event) => event.runId === previous.runId) : []
+      const matching = snapshot && snapshot.runId === previous.runId && snapshot.userMessageId === message.id ? snapshot : undefined
+      const lastRecordedAt = Math.max(previous.startedAt, matching?.updatedAt ?? 0,
+        ...events.map((event) => Date.parse(event.at)).filter(Number.isFinite))
+      const turn: ConversationTurnRecord = { ...previous, result: 'other', endedAt: lastRecordedAt, error: interruptedRunMessage }
+      if (matching) applyRunSnapshot(conversation, matching, turn, true)
+      else message.turn = turn
+    }
+    // Publish recovered messages and terminal status together, before retiring the checkpoint.
+    await persistConversation(projectId, conversation)
+    for (const message of interrupted) {
+      const runId = message.turn?.runId
+      if (runId && !journal.all().some((event) => event.runId === runId && event.type === 'run-finished')) {
+        await journal.append(runId, { type: 'run-finished', status: 'failed', error: interruptedRunMessage })
+      }
+    }
+    await removeRunSnapshot(checkpointPath)
+    log.warn('conversation.run.recovered', { projectId, conversationId: conversation.id, count: interrupted.length })
+  } catch (error) {
+    throw new WorkspaceMigrationError('Interrupted conversation recovery failed; recovery files preserved', { cause: error })
+  }
+}
+
+export function finishConversationRun(projectId: string, conversationId: string, snapshot: RunSnapshot,
+  turn: ConversationTurnRecord, interrupted = false): Promise<Project> {
+  return serializeWrite(conversationWriteScope(projectId, conversationId), async () => {
+    const project = await findProject(projectId)
+    const conversation = findConversation(project, conversationId)
+    await hydrateConversationHistory(projectId, conversation)
+    applyRunSnapshot(conversation, snapshot, turn, interrupted)
+    if (turn.endedAt !== undefined) recordConversationActivity(conversation, new Date(turn.endedAt).toISOString())
+    await persistConversation(projectId, conversation)
+    return project
+  })
+}
+
 async function persistConversation(projectId: string, conversation: Conversation): Promise<void> {
   const path = conversationPath(projectId, conversation.id)
   const state = historyStates.get(path)
@@ -580,6 +634,7 @@ async function loadShardedProjects(manifest: WorkspaceManifest): Promise<Sharded
           const { storageVersion: _version, messageIndex: _index, ...metadata } = stored
           const conversation = await normalizeConversation({ ...metadata, messages: [], agentMessages: [] })
           historyStates.set(storedPath, { index: stored.messageIndex, loaded: false })
+          await recoverInterruptedConversation(projectId, conversation)
           conversations.push(conversation)
         } else {
           if (!Array.isArray(parsed.messages)) throw new Error('Invalid conversation data')
@@ -588,6 +643,7 @@ async function loadShardedProjects(manifest: WorkspaceManifest): Promise<Sharded
           try {
             await writeJson(storedPath + '.legacy', parsed)
             await persistConversation(projectId, conversation)
+            await recoverInterruptedConversation(projectId, conversation)
           } catch (error) { throw new WorkspaceMigrationError('Conversation migration failed', { cause: error }) }
           conversations.push(conversation)
         }

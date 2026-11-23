@@ -1,3 +1,4 @@
+import { abortable, readResponseText } from './abortable'
 import { parseModelUsage, type ModelUsage } from '../shared/model-usage'
 import { randomUUID } from 'node:crypto'
 import { performance } from 'node:perf_hooks'
@@ -366,7 +367,7 @@ async function requestCompletionAttempt(
   try {
     recordPerformanceTrace({ traceId: runtime?.traceId ?? 'unknown', scope: 'agent', phase: 'fetch-start', projectId: runtime?.projectId, conversationId: runtime?.conversationId })
     timing?.onRequestStart()
-    const response = await fetch(config.baseUrl + '/chat/completions', {
+    const response = await abortable(fetch(config.baseUrl + '/chat/completions', {
       method: 'POST',
       headers: {
         Authorization: 'Bearer ' + config.apiKey,
@@ -374,7 +375,7 @@ async function requestCompletionAttempt(
       },
       body: requestBodyJson,
       signal,
-    })
+    }), signal, (late) => { void late.body?.cancel().catch(() => undefined) })
     recordPerformanceTrace({
       traceId: runtime?.traceId ?? 'unknown', scope: 'agent', phase: 'response-headers',
       projectId: runtime?.projectId, conversationId: runtime?.conversationId,
@@ -382,7 +383,7 @@ async function requestCompletionAttempt(
     })
 
     if (!response.ok) {
-      const body = await response.text()
+      const body = await readResponseText(response, signal)
       let data: ChatResponse = {}
       try {
         data = JSON.parse(body) as ChatResponse
@@ -399,7 +400,7 @@ async function requestCompletionAttempt(
     }
 
     if (!response.headers.get('content-type')?.includes('text/event-stream')) {
-      const body = await response.text()
+      const body = await readResponseText(response, signal)
       const data = JSON.parse(body) as ChatResponse
       reportUsage(data.usage)
       if (data.error) throw providerCompletionError(data.error)
@@ -466,7 +467,7 @@ async function requestCompletionAttempt(
     try {
       const decoder = new TextDecoder()
       while (true) {
-        const result = await reader.read()
+        const result = await abortable(reader.read(), signal)
         if (result.done) {
           break
         }
@@ -578,11 +579,12 @@ export async function requestCompletion(
       }
       await runtime?.onRunEvent?.({ type: 'model-call', ...modelEvent, phase: 'started' })
       const controller = new AbortController()
-      const abort = (): void => controller.abort()
+      const abort = (): void => controller.abort(signal?.reason)
       signal?.addEventListener('abort', abort, { once: true })
       let timedOut = false
       const timeout = setTimeout(() => {
         timedOut = true
+        log.warn('model.request.timeout', { ...modelEvent, timeoutMs: modelRequestTimeoutMs })
         controller.abort()
       }, modelRequestTimeoutMs)
       let modelCallStartedAt = performance.now()
@@ -813,6 +815,7 @@ export async function develop(
     todoProvider?: AgentToolProvider
     dagProvider?: AgentToolProvider
     onRunEvent?: (event: RunEventPayload) => Promise<void>
+    onCheckpoint?: (messages: AgentContextMessage[], lastUsedModelId?: string) => Promise<void>
     hotLongTermContent?: string
     onHotLongTermUpdated?: (content: string) => Promise<void>
   },
@@ -890,6 +893,7 @@ export async function develop(
   try {
     for (let requestIndex = 0; requestIndex < agentLimits.modelRequestsPerRound; requestIndex += 1) {
       throwIfAborted(runtime?.signal)
+      await runtime?.onCheckpoint?.(toStoredMessages(history), failoverState.currentModelId)
       // Budget warning: when the round is down to its last model request,
       // force a text-only wrap-up. The warning rides as a separate system
       // message at the END of the request sequence (recency beats system-
@@ -1011,7 +1015,13 @@ export async function develop(
             onProgress?.({ type: 'append', items: [item] })
           })
       } catch (error) {
-        onProgress?.({ type: 'clear-stream' })
+        const partial = error instanceof Error ? (error as CompletionError).partial : undefined
+        if (partial?.content) {
+          const item: DevelopmentTimelineItem = { type: 'block', block: { type: 'content', content: partial.content } }
+          timeline.push(item)
+          history.push({ role: 'assistant', content: partial.content, id: randomUUID(), createdAt: new Date().toISOString() })
+          onProgress?.({ type: 'commit-stream', items: [item] })
+        } else onProgress?.({ type: 'clear-stream' })
         if (runtime?.signal?.aborted) throw error
         const message = error instanceof Error ? error.message : 'Request failed'
         throw new Error(message)
@@ -1118,6 +1128,7 @@ export async function develop(
         representation: 'original',
         contextSource: 'live',
       })
+      await runtime?.onCheckpoint?.(toStoredMessages(history), failoverState.currentModelId)
       for (let index = 0; index < toolCalls.length; index += 1) {
         const toolCall = toolCalls[index]
         await runtime?.onRunEvent?.({ type: 'tool-call', toolCallId: toolCall.id, name: toolCall.function.name, phase: 'started' })
@@ -1235,6 +1246,7 @@ export async function develop(
           result: content,
           resultError: isError,
         })
+        await runtime?.onCheckpoint?.(toStoredMessages(history), failoverState.currentModelId)
         if (runtime?.signal?.aborted) {
           for (const pending of toolCalls.slice(index + 1)) {
             const stoppedContent = 'Stopped by user before completion'
