@@ -372,7 +372,7 @@ const toolReturnsNotes: Record<string, string> = {
   git_diff: 'The unstaged or staged diff text.',
   git_add: 'Confirmation with the staged paths.',
   git_unstage: 'Confirmation with the unstaged paths.',
-  git_commit: 'The commit result with the new commit id.',
+  git_commit: 'The commit or amended-commit result with the new commit id.',
   git_log: 'Recent commits with hash, author, date, and message.',
   git_get_current_branch: 'The branch name or a detached-HEAD report.',
   command_run: 'JSON {ok, output} with truncated stdout/stderr sections.',

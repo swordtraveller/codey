@@ -57,6 +57,7 @@ type ToolArguments = {
   case_sensitive?: boolean
   paths?: string[]
   message?: string
+  amend?: boolean
   staged?: boolean
   max_count?: number
   ids?: string[]
@@ -645,7 +646,7 @@ export async function runAgentTool(
       python: 'Python execution, script running, package installation, environment info, and symbol listing tools',
       node: 'npm/pnpm package operations, package.json script running, and multi-script validation tools',
       frontend: 'Development server lifecycle tools: start, status, logs, and stop',
-      git: 'Git repository tools: status, diff, add, unstage, commit, log, and branch',
+      git: 'Git repository tools: status, diff, add, unstage, commit (including explicitly requested amend of an unpublished commit), log, and branch',
     }
     if (knownToolsets[keyword]) {
       runtime?.onToolsetUnlocked?.(keyword)
@@ -753,7 +754,8 @@ export async function runAgentTool(
     if (typeof args.folder_id !== 'string' || typeof args.message !== 'string') {
       throw new Error('folder_id and message are required')
     }
-    return stringifyResult(await gitCommit(getFolder(project, args.folder_id).path, args.message, runtime?.signal))
+    if (args.amend !== undefined && typeof args.amend !== 'boolean') throw new Error('amend must be a boolean')
+    return stringifyResult(await gitCommit(getFolder(project, args.folder_id).path, args.message, runtime?.signal, args.amend === true))
   }
   if (toolCall.function.name === 'git_log') {
     if (typeof args.folder_id !== 'string' || typeof args.max_count !== 'number') {
@@ -1139,7 +1141,7 @@ export function createAgentTools(project: Project, networkAccessEnabled = false,
     { type: 'function', function: { name: 'git_diff', description: 'Show unstaged or staged changes for a project Git repository.', parameters: { type: 'object', properties: { folder_id: gitFolderId, staged: { type: 'boolean', description: 'True to show staged changes; false to show unstaged changes.' } }, required: ['folder_id', 'staged'], additionalProperties: false } } },
     { type: 'function', function: { name: 'git_add', description: 'Stage an explicit list of project files. Repository-wide paths and directories are rejected.', parameters: { type: 'object', properties: { folder_id: gitFolderId, paths: { type: 'array', items: { type: 'string', maxLength: 500, description: 'A file path relative to the repository root.' }, minItems: 1, maxItems: 100, uniqueItems: true } }, required: ['folder_id', 'paths'], additionalProperties: false } } },
     { type: 'function', function: { name: 'git_unstage', description: 'Remove an explicit list of files from the staging area while preserving their working tree contents. This does not revert or delete files.', parameters: { type: 'object', properties: { folder_id: gitFolderId, paths: { type: 'array', items: { type: 'string', maxLength: 500, description: 'A file path relative to the repository root.' }, minItems: 1, maxItems: 100, uniqueItems: true } }, required: ['folder_id', 'paths'], additionalProperties: false } } },
-    { type: 'function', function: { name: 'git_commit', description: 'Commit currently staged changes. Fails when the staging area is empty.', parameters: { type: 'object', properties: { folder_id: gitFolderId, message: { type: 'string', minLength: 1, maxLength: 5000 } }, required: ['folder_id', 'message'], additionalProperties: false } } },
+    { type: 'function', function: { name: 'git_commit', description: 'Commit currently staged changes. Set amend=true only when the user explicitly asks to amend the previous commit; this replaces HEAD and refuses commits already contained in the upstream branch. Fails when the staging area is empty.', parameters: { type: 'object', properties: { folder_id: gitFolderId, message: { type: 'string', minLength: 1, maxLength: 5000 }, amend: { type: 'boolean', description: 'Explicitly replace the current HEAD commit with one containing staged changes. Use only at the user’s direct request.' } }, required: ['folder_id', 'message'], additionalProperties: false } } },
     { type: 'function', function: { name: 'git_log', description: 'Show recent commits from a project Git repository.', parameters: { type: 'object', properties: { folder_id: gitFolderId, max_count: { type: 'integer', minimum: 1, maximum: 50 } }, required: ['folder_id', 'max_count'], additionalProperties: false } } },
     { type: 'function', function: { name: 'git_get_current_branch', description: 'Return the current branch or report a detached HEAD.', parameters: { type: 'object', properties: { folder_id: gitFolderId }, required: ['folder_id'], additionalProperties: false } } },
   ] : []
