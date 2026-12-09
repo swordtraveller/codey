@@ -26,6 +26,7 @@ import {
 } from './sandbox'
 import { runPackageManagerCommand, runPackageScript } from './node-sandbox'
 import { runNodeValidation, type NodeValidationCheckInput } from './node-validation'
+import { getDockerInfo, requestDockerEnvironment, stopDockerEnvironment } from './docker-sandbox'
 import {
   getFrontendServer,
   getFrontendServerLogs,
@@ -71,6 +72,10 @@ type ToolArguments = {
   script?: string
   checks?: NodeValidationCheckInput[]
   server_id?: string
+  image?: string
+  working_folder_id?: string
+  working_directory?: string
+  environment_id?: string
 }
 
 type TreeNode = {
@@ -647,6 +652,7 @@ export async function runAgentTool(
       node: 'npm/pnpm package operations, package.json script running, and multi-script validation tools',
       frontend: 'Development server lifecycle tools: start, status, logs, and stop',
       git: 'Git repository tools: status, diff, add, unstage, commit (including explicitly requested amend of an unpublished commit), log, and branch',
+      docker: 'Docker daemon and image information, plus requesting reusable container environments for project folders',
     }
     if (knownToolsets[keyword]) {
       runtime?.onToolsetUnlocked?.(keyword)
@@ -659,6 +665,39 @@ export async function runAgentTool(
       found: [],
       description: `No hidden toolset matches "${keyword}". Available toolsets: ${Object.keys(knownToolsets).join(', ')}.`,
     })
+  }
+  if (toolCall.function.name.startsWith('docker_')) {
+    const enabledInterpreters = commandExecution?.enabled
+      ? (Object.entries(commandExecution.enabledEnvironments) as Array<[CommandInterpreter, CommandEnvironment[]]>).filter(([, environments]) => environments.includes('docker')).map(([interpreter]) => interpreter)
+      : []
+    if (toolCall.function.name === 'docker_info') {
+      return stringifyResult({
+        ...await getDockerInfo(project, runtime?.conversationId ?? 'unknown', runtime?.signal),
+        enabled: enabledInterpreters.length > 0,
+        enabled_interpreters: enabledInterpreters,
+      })
+    }
+    if (!enabledInterpreters.length) throw new Error('Docker command execution is disabled')
+    if (!runtime?.conversationId) throw new Error('Docker tools require an active conversation')
+    if (toolCall.function.name === 'docker_stop') {
+      if (typeof args.environment_id !== 'string' || !args.environment_id) throw new Error('environment_id is required')
+      return stringifyResult(await stopDockerEnvironment(project, runtime.conversationId, args.environment_id, runtime.signal))
+    }
+    if (toolCall.function.name === 'docker_request') {
+      if (typeof args.image !== 'string' || !args.image.trim()) throw new Error('image is required')
+      if (!Array.isArray(args.folder_ids) || !args.folder_ids.every((id) => typeof id === 'string')) throw new Error('folder_ids must be an array of project folder IDs')
+      if (typeof args.working_folder_id !== 'string') throw new Error('working_folder_id is required')
+      if (args.working_directory !== undefined && typeof args.working_directory !== 'string') throw new Error('working_directory must be a string')
+      return stringifyResult(await requestDockerEnvironment({
+        project,
+        conversationId: runtime.conversationId,
+        image: args.image.trim(),
+        folderIds: args.folder_ids,
+        workingFolderId: args.working_folder_id,
+        workingDirectory: args.working_directory,
+        signal: runtime.signal,
+      }))
+    }
   }
   if (toolCall.function.name === 'command_run') {
     if (!commandExecution?.enabled) {
@@ -676,6 +715,8 @@ export async function runAgentTool(
     if (args.environment !== undefined && !['bare', 'wsl2', 'docker'].includes(args.environment)) {
       throw new Error(`environment must be one of: bare, wsl2, docker`)
     }
+    if (args.environment_id !== undefined && (typeof args.environment_id !== 'string' || !args.environment_id)) throw new Error('environment_id must be a nonempty string')
+    if (args.environment_id && args.environment !== undefined && args.environment !== 'docker') throw new Error('environment_id requires environment docker')
     if (args.timeout_seconds !== undefined && (typeof args.timeout_seconds !== 'number' || !Number.isInteger(args.timeout_seconds))) {
       throw new Error('timeout_seconds must be an integer')
     }
@@ -689,7 +730,8 @@ export async function runAgentTool(
       config: commandExecution,
       command: args.command,
       overrideInterpreter: args.interpreter as CommandInterpreter | undefined,
-      overrideEnvironment: args.environment as CommandEnvironment | undefined,
+      overrideEnvironment: (args.environment_id && args.environment === undefined ? 'docker' : args.environment) as CommandEnvironment | undefined,
+      environmentId: args.environment_id,
       requestedTimeoutSeconds: typeof args.timeout_seconds === 'number' ? args.timeout_seconds : undefined,
       workspaceFolderId: folder.id,
       workspacePath: folder.path,
@@ -1033,7 +1075,7 @@ export function buildRunCommandTool(project: Project, config: CommandExecutionCo
     bashEnvNotes.push('bash/wsl2: true Linux environment; host paths under /mnt/<drive>/. POSIX paths and tools.')
   }
   if (availableCombos.includes('bash (docker)')) {
-    bashEnvNotes.push('bash/docker: disposable Linux container; the project folder is mounted read-write at /work (nothing else on the host is mounted).')
+    bashEnvNotes.push('bash/docker: use docker_request for a reusable Linux container when you need an SDK or installed tools to persist; otherwise this is a disposable container. Only selected project folders are mounted read-write.')
   }
   const pwshEnvNotes: string[] = []
   if (availableCombos.includes('pwsh7 (bare)') || availableCombos.includes('pwsh51 (bare)') || (interpreters.length === 0 && environments.length === 0)) {
@@ -1043,7 +1085,7 @@ export function buildRunCommandTool(project: Project, config: CommandExecutionCo
     pwshEnvNotes.push('pwsh7/wsl2: PowerShell 7 inside the Linux distro; host paths under /mnt/<drive>/. PowerShell syntax with POSIX paths and Linux tools.')
   }
   if (availableCombos.includes('pwsh7 (docker)') || availableCombos.includes('pwsh51 (docker)')) {
-    pwshEnvNotes.push('pwsh7/docker, pwsh51/docker: runs on the Linux container image (pwsh on Linux); the project folder is mounted read-write at /work.')
+    pwshEnvNotes.push('pwsh7/docker, pwsh51/docker: runs on Linux containers. Use docker_request and pass its environment_id to command_run to reuse installed tools; only selected project folders are mounted read-write.')
   }
 
   const durationGateSeconds = config.review?.durationAllowSeconds ?? defaultCommandReviewConfig.durationAllowSeconds
@@ -1072,6 +1114,7 @@ export function buildRunCommandTool(project: Project, config: CommandExecutionCo
           command: { type: 'string', minLength: 1, maxLength: 10_000, description: 'The shell command to execute, written natively for the chosen interpreter.' },
           interpreter: { type: 'string', enum: ['bash', 'pwsh7', 'pwsh51'], description: 'Optional. Override the session interpreter for this call; must be one of the enabled combos.' },
           environment: { type: 'string', enum: ['bare', 'wsl2', 'docker'], description: 'Optional. Override the session environment for this call; must be one of the enabled combos.' },
+          environment_id: { type: 'string', description: 'Optional reusable environment returned by docker_request; selects that container for this command.' },
           timeout_seconds: { type: 'integer', minimum: 1, maximum: 86_400, description: 'Requested timeout in seconds; 30 is typical. Above 60 requires user approval (denied if the user rejects); capped at 600 when manual confirmation is disabled.' },
         },
         required: ['folder_id', 'command'],
@@ -1136,6 +1179,12 @@ export function createAgentTools(project: Project, networkAccessEnabled = false,
     { type: 'function', function: { name: 'frontend_stop_dev_server', description: 'Stop a development server started by this conversation and its child process tree.', parameters: { type: 'object', properties: { server_id: { type: 'string' } }, required: ['server_id'], additionalProperties: false } } },
   ] : []
 
+  const dockerTools = activeToolsets?.includes('docker') ? [
+    { type: 'function', function: { name: 'docker_stop', description: 'Stop a reusable Docker environment owned by this conversation, preserving installed tools and files. The next command_run with this environment_id restarts it. Requires Docker command execution to be enabled.', parameters: { type: 'object', properties: { environment_id: { type: 'string', description: 'Environment ID returned by docker_request or docker_info.' } }, required: ['environment_id'], additionalProperties: false } } },
+    { type: 'function', function: { name: 'docker_info', description: 'Inspect Docker daemon availability, local images, current conversation environments, and attached project folder IDs that may be mounted.', parameters: { type: 'object', properties: {}, additionalProperties: false } } },
+    { type: 'function', function: { name: 'docker_request', description: 'Request a reusable Linux Docker environment (image must provide /bin/sh and sleep). Requires Docker command execution to be enabled. Installed tools persist until the container is deleted; shell variables and cd do not persist across commands. Running environments remain until stopped with docker_stop. Codey validates attached folder IDs, pulls the requested image when needed, and mounts only those folders read-write. Use command_run with the returned environment_id to run commands there.', parameters: { type: 'object', properties: { image: { type: 'string', minLength: 1, maxLength: 255, description: 'Docker image reference, for example mcr.microsoft.com/dotnet/sdk:10.0 (choose a version compatible with the project).' }, folder_ids: { type: 'array', minItems: 1, maxItems: 20, uniqueItems: true, items: folderId, description: 'Attached project folder IDs to mount.' }, working_folder_id: { ...folderId, description: 'Folder ID to use as the container working directory; must also appear in folder_ids.' }, working_directory: { type: 'string', description: 'Optional relative path inside that folder.' } }, required: ['image', 'folder_ids', 'working_folder_id'], additionalProperties: false } } },
+  ] : []
+
   const gitTools = activeToolsets?.includes('git') ? [
     { type: 'function', function: { name: 'git_status', description: 'Show the concise working tree and staging status for a project Git repository.', parameters: { type: 'object', properties: { folder_id: gitFolderId }, required: ['folder_id'], additionalProperties: false } } },
     { type: 'function', function: { name: 'git_diff', description: 'Show unstaged or staged changes for a project Git repository.', parameters: { type: 'object', properties: { folder_id: gitFolderId, staged: { type: 'boolean', description: 'True to show staged changes; false to show unstaged changes.' } }, required: ['folder_id', 'staged'], additionalProperties: false } } },
@@ -1151,7 +1200,7 @@ export function createAgentTools(project: Project, networkAccessEnabled = false,
     ...commandTools,
     todoToolDefinition,
     dagToolDefinition,
-    { type: 'function', function: { name: 'find_hidden_toolset', description: 'Unlock a hidden toolset by keyword. Hidden toolsets contain specialized tools (currently: python, node, frontend, git). The unlocked tools are appended to your tool list from the next request onward and stay unlocked for the whole conversation. Call this before attempting work that needs a specialized tool; the returned JSON lists matched toolsets.', parameters: { type: 'object', properties: { keyword: { type: 'string', minLength: 1, maxLength: 100, description: 'The toolset keyword to unlock, e.g. "python".' } }, required: ['keyword'], additionalProperties: false } } },
+    { type: 'function', function: { name: 'find_hidden_toolset', description: 'Unlock a hidden toolset by keyword. Hidden toolsets contain specialized tools (currently: python, node, frontend, git, docker). The unlocked tools are appended to your tool list from the next request onward and stay unlocked for the whole conversation. Call this before attempting work that needs a specialized tool; the returned JSON lists matched toolsets.', parameters: { type: 'object', properties: { keyword: { type: 'string', minLength: 1, maxLength: 100, description: 'The toolset keyword to unlock, e.g. "python".' } }, required: ['keyword'], additionalProperties: false } } },
     { type: 'function', function: { name: 'context_search', description: 'Search indexed conversation Cold truth and summary records. Returns metadata only; use context_read for content.', parameters: { type: 'object', properties: { query: { type: 'string', minLength: 1, maxLength: 500 }, limit: { type: 'integer', minimum: 1, maximum: 20 } }, required: ['query'], additionalProperties: false } } },
     { type: 'function', function: { name: 'context_read', description: 'Read selected conversation context records. Truth records are authoritative; summaries are explicitly lossy and non-authoritative.', parameters: { type: 'object', properties: { ids: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 20 } }, required: ['ids'], additionalProperties: false } } },
     { type: 'function', function: { name: 'directory_list', description: 'List files and directories in a project folder.', parameters: { type: 'object', properties: pathProperties, required: pathRequired, additionalProperties: false } } },
@@ -1162,6 +1211,7 @@ export function createAgentTools(project: Project, networkAccessEnabled = false,
     ...nodeTools,
     ...frontendTools,
     ...gitTools,
+    ...dockerTools,
     { type: 'function', function: { name: 'project_tree', description: 'Return a filtered directory tree from one project folder.', parameters: { type: 'object', properties: { ...pathProperties, max_depth: { type: 'integer', minimum: 0, maximum: 8 } }, required: [...pathRequired, 'max_depth'], additionalProperties: false } } },
     { type: 'function', function: { name: 'project_search_text', description: 'Search text across all or selected project folders using a JavaScript regular expression.', parameters: { type: 'object', properties: { query: { type: 'string' }, file_pattern: { type: ['string', 'null'], description: 'Optional relative glob such as **/*.py.' }, case_sensitive: { type: 'boolean' }, folder_ids: { type: 'array', items: folderId, uniqueItems: true, description: 'Optional folder IDs. Omit to search all project folders.' } }, required: ['query', 'case_sensitive'], additionalProperties: false } } },
   ]

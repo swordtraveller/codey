@@ -14,6 +14,7 @@ export { parseAuditVerdict, buildAuditPromptTemplate } from './command-audit'
 import { evaluateCommandRules, type CommandRuleLayer } from '../shared/command-rules'
 import { resolveBareBashExecutable, resolveBarePwshExecutable } from './shell-detect'
 import { commandExecutionSupported, dockerBashImage, dockerPwshImage, type CommandEnvironment, type CommandInterpreter, type CommandReviewStep } from '../shared/types'
+import { executeInDockerEnvironment } from './docker-sandbox'
 
 const OUTPUT_LIMIT = 2_000
 
@@ -215,7 +216,7 @@ export type RunCommandOutcome = {
 }
 
 export async function executeCommand(options: {
-  project: { folders: Array<{ id: string; path: string }> }
+  project: { id?: string; folders: Array<{ id: string; path: string }> }
   conversationId: string
   config: CommandExecutionConfig
   command: string
@@ -225,6 +226,7 @@ export async function executeCommand(options: {
   requestedTimeoutSeconds?: number
   workspaceFolderId: string
   workspacePath: string
+  environmentId?: string
   runtime: CommandExecutorRuntime
 }): Promise<RunCommandOutcome> {
   const { config, command, runtime } = options
@@ -241,7 +243,10 @@ export async function executeCommand(options: {
 
   // Resolve the effective interpreter/environment (model may override).
   const effectiveInterpreter = options.overrideInterpreter ?? config.interpreter
-  const effectiveEnvironment = options.overrideEnvironment ?? config.environment
+  const effectiveEnvironment = options.overrideEnvironment ?? (options.environmentId ? 'docker' : config.environment)
+  if (options.environmentId && (effectiveEnvironment !== 'docker' || !options.project.id)) {
+    return { ok: false, output: 'A reusable environment requires Docker and a project ID.', audit, steps: earlySteps }
+  }
 
   // Combo validation: the effective combo must be enabled and supported.
   const enabledForInterpreter = config.enabledEnvironments[effectiveInterpreter] ?? []
@@ -401,7 +406,23 @@ export async function executeCommand(options: {
       if (effectiveEnvironment === 'wsl2') {
         result = await runWsl2(effectiveInterpreter, trimmed, options.workspacePath, timeoutSeconds, runtime.signal)
       } else if (effectiveEnvironment === 'docker') {
-        result = await runDocker(effectiveInterpreter, trimmed, options.workspacePath, timeoutSeconds, runtime.signal)
+        result = options.environmentId
+          ? await executeInDockerEnvironment({
+              environmentId: options.environmentId,
+              project: { id: options.project.id!, folders: options.project.folders },
+              conversationId: options.conversationId,
+              folderId: options.workspaceFolderId,
+              interpreter: effectiveInterpreter,
+              command: trimmed,
+              timeoutSeconds,
+              signal: runtime.signal,
+            }).then((result) => ({
+              stdout: clip(result.stdout),
+              stderr: clip(result.stderr),
+              exitCode: result.code,
+              timedOut: result.timedOut,
+            }))
+          : await runDocker(effectiveInterpreter, trimmed, options.workspacePath, timeoutSeconds, runtime.signal)
       } else {
         result = await runBare(effectiveInterpreter, trimmed, options.workspacePath, timeoutSeconds, runtime.signal)
       }
@@ -415,7 +436,7 @@ export async function executeCommand(options: {
     }
     const durationMs = Date.now() - startedAt
     audit.push({
-      description: `executed (${config.interpreter}/${config.environment}) exit=${result.exitCode ?? 'n/a'} timeout=${timeoutSeconds}s duration=${Math.round(durationMs / 100) / 10}s`,
+      description: `executed (${effectiveInterpreter}/${effectiveEnvironment}) exit=${result.exitCode ?? 'n/a'} timeout=${timeoutSeconds}s duration=${Math.round(durationMs / 100) / 10}s`,
       simulated: false,
     })
     decide({ at: new Date().toISOString(), command: trimmed, decision: 'executed', timeoutSeconds })

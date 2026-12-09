@@ -368,6 +368,9 @@ const toolReturnsNotes: Record<string, string> = {
   layered_context_hot_long_term_update: 'JSON {ok, changed, tokens, tokenBudget}; tokens include the Long-term message wrapper and count toward Hot. Errors leave the previous content unchanged and oversize errors include attemptedTokens.',
   web_search: 'JSON array of {title, url, snippet} results.',
   web_open: 'The page text content.',
+  docker_info: 'JSON with daemon availability, enabled interpreters, local images, mountable folder IDs and this conversation’s reusable environments.',
+  docker_request: 'JSON with environment_id, image, status, mounted folder IDs, container paths and working directory.',
+  docker_stop: 'JSON with environment_id, stopped status and reusable flag; installed tools remain available.',
   git_status: 'The concise working tree and staging status.',
   git_diff: 'The unstaged or staged diff text.',
   git_add: 'Confirmation with the staged paths.',
@@ -391,7 +394,7 @@ const toolReturnsNotes: Record<string, string> = {
 }
 
 /** Hidden-toolset membership by tool-name prefix; prefixes are unique per
- *  toolset (python_/node_/frontend_/git_) and stable in createAgentTools. */
+ *  toolset (python_/node_/frontend_/git_/docker_) and stable in createAgentTools. */
 /** Toolset membership by tool-name prefix; prefixes are unique per toolset
  *  and stable in createAgentTools. Every tool follows `<toolset>_<action>`
  *  except the find_hidden_toolset meta tool. */
@@ -407,6 +410,7 @@ const toolsetByPrefix: Array<{ prefix: string; toolset: string; hidden: boolean 
   { prefix: 'node_', toolset: 'node', hidden: true },
   { prefix: 'frontend_', toolset: 'frontend', hidden: true },
   { prefix: 'git_', toolset: 'git', hidden: true },
+  { prefix: 'docker_', toolset: 'docker', hidden: true },
 ]
 
 /** Builds the read-only tool help snapshot from live built-in definitions and
@@ -436,7 +440,7 @@ async function buildToolHelpSnapshot(projectRoot?: string): Promise<ToolHelpSnap
     null,
     // Show every hidden-toolset tool as well — the help viewer documents the
     // full catalog regardless of what the current conversation unlocked.
-    ['python', 'node', 'frontend', 'git'],
+    ['python', 'node', 'frontend', 'git', 'docker'],
   )] as Array<{
     function: { name?: string; description?: string; parameters?: unknown }
   }>
