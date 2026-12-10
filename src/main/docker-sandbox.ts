@@ -13,6 +13,7 @@ type DockerContainer = {
 type Environment = { id: string; container: DockerContainer; folders: Map<string, string> }
 const outputLimit = 50_000
 const label = 'com.codey.'
+export const dockerScratchPath = '/tmp/codey'
 
 function runDocker(args: string[], timeoutMs = 120_000, signal?: AbortSignal): Promise<DockerResult> {
   signal?.throwIfAborted()
@@ -103,13 +104,13 @@ export async function getDockerInfo(project: Project, conversationId: string, si
   for (const name of assertOk(listed, 'Listing Docker environments').split(/\r?\n/).filter(Boolean)) {
     try {
       const { id, container, folders } = await inspectEnvironment(project, conversationId, name.replace(/^codey-/, ''), signal)
-      environments.push({ environment_id: id, image: container.Config.Image, status: container.State.Status, folder_ids: [...folders.keys()], working_directory: container.Config.WorkingDir })
+      environments.push({ environment_id: id, image: container.Config.Image, status: container.State.Status, folder_ids: [...folders.keys()], working_directory: container.Config.WorkingDir, scratch_path: dockerScratchPath })
     } catch (error) {
       signal?.throwIfAborted()
       environments.push({ environment_id: name.replace(/^codey-/, ''), status: 'unavailable', error: error instanceof Error ? error.message : String(error) })
     }
   }
-  return { available: true, server_version: version.stdout.trim(), images, mountable_folders, environments }
+  return { available: true, server_version: version.stdout.trim(), images, mountable_folders, scratch_path: dockerScratchPath, environments }
 }
 
 export async function requestDockerEnvironment(input: {
@@ -154,12 +155,20 @@ export async function requestDockerEnvironment(input: {
     assertOk(await runDocker(['start', containerName], 30_000, signal), 'Starting Docker environment')
     const state = assertOk(await runDocker(['inspect', '--format', '{{.State.Running}}', containerName], 15_000, signal), 'Checking Docker environment')
     if (state !== 'true') throw new Error('Docker environment exited during startup; the image must provide /bin/sh and sleep')
+    assertOk(await initializeScratch(containerName, signal), 'Initializing Docker scratch directory')
     signal?.throwIfAborted()
   } catch (error) {
     await runDocker(['rm', '-f', containerName], 15_000).catch(() => undefined)
     throw error
   }
-  return { environment_id: environmentId, image, status: 'running', folder_ids: folderIds, working_directory: workingDirectory, mounts: selected.map(({ id }) => ({ folder_id: id, container_path: `/work/${id}` })) }
+  return { environment_id: environmentId, image, status: 'running', folder_ids: folderIds, working_directory: workingDirectory, scratch_path: dockerScratchPath, mounts: selected.map(({ id }) => ({ folder_id: id, container_path: `/work/${id}` })) }
+}
+
+// Run explicitly after startup so a returned environment has usable scratch space.
+// Repeat before commands to support containers created by older Codey versions
+// and recreate the directory if a previous command removed it.
+function initializeScratch(containerId: string, signal?: AbortSignal): Promise<DockerResult> {
+  return runDocker(['exec', '-w', '/', containerId, 'mkdir', '-p', dockerScratchPath], 15_000, signal)
 }
 
 export async function executeInDockerEnvironment(input: {
@@ -177,6 +186,10 @@ export async function executeInDockerEnvironment(input: {
   let timedOut = false
   try {
     if (!container.State.Running) assertOk(await runDocker(['start', container.Id], 30_000, input.signal), 'Restarting Docker environment')
+    const initialized = await initializeScratch(container.Id, input.signal)
+    timedOut = initialized.timedOut
+    assertOk(initialized, 'Initializing Docker scratch directory')
+    input.signal?.throwIfAborted()
     const root = `/work/${input.folderId}`
     const defaultDirectory = container.Config.WorkingDir
     const workdir = defaultDirectory === root || defaultDirectory.startsWith(root + '/') ? defaultDirectory : root

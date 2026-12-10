@@ -30,6 +30,7 @@ const config = {
 }
 const request = { project, conversationId: 'conversation', image: 'mcr.microsoft.com/dotnet/sdk:8.0', folderIds: ['root'], workingFolderId: 'root' }
 const command = { environmentId, project, conversationId: 'conversation', folderId: 'root', interpreter: 'bash' as const, command: 'dotnet build NetDb.slnx', timeoutSeconds: 60 }
+const isScratchInit = (args: string[]): boolean => args[0] === 'exec' && args[4] === 'mkdir'
 const toolCall = (name: string, args: unknown): ToolCall => ({ id: 'call', type: 'function', function: { name, arguments: JSON.stringify(args) } })
 type Reply = { stdout?: string; stderr?: string; code?: number; error?: Error; pending?: boolean }
 function metadata() {
@@ -85,7 +86,7 @@ describe('Docker sandbox', () => {
 
   it('lists local images, permitted folders and recovered environments', async () => {
     const info = await getDockerInfo(project, 'conversation')
-    expect(info).toMatchObject({ available: true, images: [{ repository: 'sdk', tag: '8.0' }], mountable_folders: [{ folder_id: 'root' }], environments: [{ environment_id: environmentId, working_directory: '/work/root/src' }] })
+    expect(info).toMatchObject({ available: true, images: [{ repository: 'sdk', tag: '8.0' }], mountable_folders: [{ folder_id: 'root' }], environments: [{ environment_id: environmentId, working_directory: '/work/root/src', scratch_path: '/tmp/codey' }] })
     expect(calls.find((args) => args[0] === 'ps')).toContain('label=com.codey.conversation=conversation')
   })
 
@@ -112,13 +113,14 @@ describe('Docker sandbox', () => {
 
   it('creates a reusable container with only selected mounts and a working shell entrypoint', async () => {
     const result = await requestDockerEnvironment({ ...request, workingDirectory: 'src\\NetDb' })
-    expect(result).toMatchObject({ status: 'running', folder_ids: ['root'], working_directory: '/work/root/src/NetDb' })
+    expect(result).toMatchObject({ status: 'running', folder_ids: ['root'], working_directory: '/work/root/src/NetDb', scratch_path: '/tmp/codey' })
     expect(calls.some((args) => args[0] === 'pull')).toBe(false)
     const create = calls.find((args) => args[0] === 'create')!
     expect(create).toContain('type=bind,src=' + workspace + ',dst=/work/root')
     expect(create).toContain('com.codey.conversation=conversation')
     expect(create.slice(create.indexOf('--entrypoint'), create.indexOf('--entrypoint') + 2)).toEqual(['--entrypoint', '/bin/sh'])
     expect(create.slice(-3)).toEqual([request.image, '-c', 'while :; do sleep 3600; done'])
+    expect(calls.at(-1)).toEqual(['exec', '-w', '/', create[2], 'mkdir', '-p', '/tmp/codey'])
     expect(create).not.toContain('--rm')
     expect(create).not.toContain('--privileged')
   })
@@ -131,7 +133,7 @@ describe('Docker sandbox', () => {
   it('pulls a missing image before creating the environment', async () => {
     reply = (args) => args[0] === 'image' && args[1] === 'inspect' ? { code: 1 } : normalReply(args)
     await requestDockerEnvironment(request)
-    expect(calls.map((args) => args[0])).toEqual(['image', 'pull', 'create', 'start', 'inspect'])
+    expect(calls.map((args) => args[0])).toEqual(['image', 'pull', 'create', 'start', 'inspect', 'exec'])
   })
 
   it('never creates an environment after a failed pull', async () => {
@@ -143,6 +145,12 @@ describe('Docker sandbox', () => {
   it('cleans up a container when startup fails', async () => {
     reply = (args) => args[0] === 'start' ? { code: 1, stderr: 'startup failed' } : normalReply(args)
     await expect(requestDockerEnvironment(request)).rejects.toThrow('Starting Docker environment')
+    expect(calls.at(-1)?.slice(0, 2)).toEqual(['rm', '-f'])
+  })
+
+  it('removes the new container if scratch initialization fails', async () => {
+    reply = (args) => isScratchInit(args) ? { code: 1, stderr: 'mkdir unavailable' } : normalReply(args)
+    await expect(requestDockerEnvironment(request)).rejects.toThrow('Initializing Docker scratch directory')
     expect(calls.at(-1)?.slice(0, 2)).toEqual(['rm', '-f'])
   })
 
@@ -173,10 +181,17 @@ describe('Docker sandbox', () => {
     expect(await executeInDockerEnvironment(command)).toMatchObject({ code: 0 })
   })
 
+  it('initializes scratch for a legacy running environment before its command', async () => {
+    expect(await executeInDockerEnvironment(command)).toMatchObject({ code: 0 })
+    expect(calls.map((args) => args[0])).toEqual(['inspect', 'exec', 'exec'])
+    expect(calls[1]).toEqual(['exec', '-w', '/', 'container-id', 'mkdir', '-p', '/tmp/codey'])
+    expect(calls[2]).toEqual(['exec', '-w', '/work/root/src', 'container-id', 'sh', '-c', command.command])
+  })
+
   it('recovers and restarts a stopped environment without reinstalling tools', async () => {
     container.State.Running = false
     expect(await executeInDockerEnvironment(command)).toMatchObject({ code: 0, stdout: 'Build succeeded.' })
-    expect(calls.map((args) => args[0])).toEqual(['inspect', 'start', 'exec'])
+    expect(calls.map((args) => args[0])).toEqual(['inspect', 'start', 'exec', 'exec'])
     expect(calls.at(-1)).toEqual(['exec', '-w', '/work/root/src', 'container-id', 'sh', '-c', command.command])
     calls.length = 0
     container.State.Running = true
@@ -191,9 +206,55 @@ describe('Docker sandbox', () => {
     await expect(stopDockerEnvironment(project, 'conversation', environmentId)).rejects.toThrow('Stopping Docker environment failed')
   })
 
+  it('does not run a command when scratch initialization fails', async () => {
+    reply = (args) => isScratchInit(args) ? { code: 1, stderr: 'Permission denied' } : normalReply(args)
+    await expect(executeInDockerEnvironment(command)).rejects.toThrow('Initializing Docker scratch directory failed: Permission denied')
+    expect(calls.map((args) => args[0])).toEqual(['inspect', 'exec'])
+    expect(isScratchInit(calls.at(-1)!)).toBe(true)
+  })
+
+  it('stops the environment when scratch initialization times out', async () => {
+    vi.useFakeTimers()
+    reply = (args) => isScratchInit(args) ? { pending: true } : normalReply(args)
+    const result = expect(executeInDockerEnvironment(command)).rejects.toThrow('Initializing Docker scratch directory')
+    await vi.advanceTimersByTimeAsync(15_001)
+    await result
+    expect(calls.map((args) => args[0])).toEqual(['inspect', 'exec', 'stop'])
+    expect(calls.at(-1)).toEqual(['stop', '-t', '0', 'container-id'])
+  })
+
+  it('stops the environment when scratch initialization is cancelled', async () => {
+    const controller = new AbortController()
+    reply = (args) => {
+      if (isScratchInit(args)) { queueMicrotask(() => controller.abort()); return { pending: true } }
+      return normalReply(args)
+    }
+    await expect(executeInDockerEnvironment({ ...command, signal: controller.signal })).rejects.toThrow()
+    expect(calls.map((args) => args[0])).toEqual(['inspect', 'exec', 'stop'])
+  })
+
+  it('removes the new container if its scratch initialization times out', async () => {
+    vi.useFakeTimers()
+    reply = (args) => isScratchInit(args) ? { pending: true } : normalReply(args)
+    const result = expect(requestDockerEnvironment(request)).rejects.toThrow('Initializing Docker scratch directory')
+    await vi.advanceTimersByTimeAsync(15_001)
+    await result
+    expect(calls.at(-1)?.slice(0, 2)).toEqual(['rm', '-f'])
+  })
+
+  it('removes the new container if cancellation arrives after scratch initialization', async () => {
+    const controller = new AbortController()
+    reply = (args) => {
+      if (isScratchInit(args)) queueMicrotask(() => controller.abort())
+      return normalReply(args)
+    }
+    await expect(requestDockerEnvironment({ ...request, signal: controller.signal })).rejects.toThrow()
+    expect(calls.at(-1)?.slice(0, 2)).toEqual(['rm', '-f'])
+  })
+
   it('stops the container on command timeout instead of only killing its CLI client', async () => {
     vi.useFakeTimers()
-    reply = (args) => args[0] === 'exec' ? { pending: true } : normalReply(args)
+    reply = (args) => args[0] === 'exec' && !isScratchInit(args) ? { pending: true } : normalReply(args)
     const result = executeInDockerEnvironment({ ...command, timeoutSeconds: 1 })
     await vi.advanceTimersByTimeAsync(1001)
     expect(await result).toMatchObject({ code: null, timedOut: true })
@@ -204,7 +265,7 @@ describe('Docker sandbox', () => {
   it('stops the container when an executing command is cancelled', async () => {
     const controller = new AbortController()
     reply = (args) => {
-      if (args[0] === 'exec') { queueMicrotask(() => controller.abort()); return { pending: true } }
+      if (args[0] === 'exec' && !isScratchInit(args)) { queueMicrotask(() => controller.abort()); return { pending: true } }
       return normalReply(args)
     }
     const result = await executeInDockerEnvironment({ ...command, signal: controller.signal })
@@ -285,7 +346,7 @@ describe('Docker sandbox', () => {
       requestConfirmation: async () => ({ approved: false, timeoutSeconds: 60 }), recordAudit,
     }))
     expect(output).toMatchObject({ ok: true, output: expect.stringContaining('Build succeeded.') })
-    expect(calls.map((args) => args[0])).toEqual(['inspect', 'exec'])
+    expect(calls.map((args) => args[0])).toEqual(['inspect', 'exec', 'exec'])
     expect(recordAudit).toHaveBeenCalledWith(expect.objectContaining({ description: expect.stringContaining('bash/docker') }))
     expect(onReviewTrail).toHaveBeenCalled()
   })

@@ -47,7 +47,7 @@ Use the returned ID for both `command_run` calls, choosing timeouts appropriate 
   "folder_id": "root",
   "environment_id": "<returned environment_id>",
   "interpreter": "bash",
-  "command": "dotnet build NetDb.slnx",
+  "command": "dotnet build NetDb.slnx --artifacts-path /tmp/codey/artifacts",
   "timeout_seconds": 300
 }
 ```
@@ -57,21 +57,24 @@ Use the returned ID for both `command_run` calls, choosing timeouts appropriate 
   "folder_id": "root",
   "environment_id": "<returned environment_id>",
   "interpreter": "bash",
-  "command": "dotnet test NetDb.slnx",
+  "command": "dotnet test NetDb.slnx --artifacts-path /tmp/codey/artifacts",
   "timeout_seconds": 300
 }
 ```
 
-Installed SDKs, packages, caches and other container files persist across commands and stop/start cycles. Each command gets a fresh shell: shell variables and `cd` do not persist. If the environment’s configured working directory is inside the command’s selected mount, that directory is used; otherwise the selected mount root is used.
+Installed SDKs, packages, caches and other container files persist across commands and stop/start cycles. Each environment provides a writable `/tmp/codey` scratch directory in the container layer; use it for generated files and build outputs so they do not need to be written into the host-mounted project folder. Each command gets a fresh shell: shell variables and `cd` do not persist. If the environment’s configured working directory is inside the command’s selected mount, that directory is used; otherwise the selected mount root is used.
 
 ## Mounts and lifecycle
 
 - Only explicitly selected attached project folders are mounted, at `/work/<folder_id>`, with write access. Container edits therefore change real project files. Host paths and arbitrary Docker flags are not accepted from the model.
 - Containers are labeled with project, conversation and environment IDs. Reuse checks those labels and verifies bind mounts against currently attached folders. Changed or removed folders require a new environment.
-- Images must provide `/bin/sh` and `sleep`. Codey overrides the entrypoint with a keepalive shell, adds `--init` and `no-new-privileges`, and checks that the container is running after startup. Windows images and shell-less images are unsupported.
+- Images must provide `/bin/sh`, `sleep` and `mkdir`, with permission to create `/tmp/codey`. Codey overrides the entrypoint with a keepalive shell, adds `--init` and `no-new-privileges`, and checks that the container is running after startup. Windows images and shell-less images are unsupported.
+- Codey creates `/tmp/codey` explicitly before returning a new environment and before each reused command, including for containers created by older Codey versions. `docker_info` reports this designated path without creating it. Initialization failures prevent the user command from starting; timeout or cancellation stops an existing environment.
 - Failed or cancelled creation attempts remove the newly created container. Command cancellation or timeout stops the entire environment so an orphaned Docker exec command cannot continue; installed files remain available for restart.
 - Running environments remain until stopped. App exit does not automatically stop or delete them. A later run in the same project/conversation can recover them with `docker_info`, including after restarting Codey.
 - `docker_stop` preserves the container; there is currently no deletion tool. Delete an unwanted `codey-<environment_id>` container manually with Docker Desktop or the Docker CLI. Deleting it loses installed container files; mounted project files remain on the host.
-- Containers use Docker’s default networking. This version does not expose custom networks, published ports, resource limits, environment variables, arbitrary host mounts, privileged mode or the Docker socket as request parameters. Image pulls and package installs use Docker/container networking independently of the read-only web tools switch.
+- For .NET SDK 8 and later, `--artifacts-path /tmp/codey/artifacts` keeps `bin`/`obj` build outputs in the container scratch area across commands. Older SDKs may not support this option; use an SDK-compatible output setting or build a container-side copy of the source when necessary.
+
+Containers use Docker’s default networking. This version does not expose custom networks, published ports, resource limits, environment variables, arbitrary host mounts, privileged mode or the Docker socket as request parameters. Image pulls and package installs use Docker/container networking independently of the read-only web tools switch.
 
 The Docker sandbox is separate from the public application deployment described in `docker/README.md`.
