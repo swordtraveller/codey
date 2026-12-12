@@ -17,37 +17,47 @@ function getTextContent(node: ReactNode): string {
   }).join('')
 }
 
-function MarkdownCodeBlock({ children }: { children?: ReactNode }): React.JSX.Element {
+function MarkdownCopyButton({ kind, onCopy }: { kind: 'code' | 'table'; onCopy: () => Promise<void> }): React.JSX.Element {
   const { t } = useTranslation()
   const [copyStatus, setCopyStatus] = useState<'idle' | 'copied' | 'failed'>('idle')
-  const code = getTextContent(children)
-  const label = copyStatus === 'copied' ? t('codeCopied') : copyStatus === 'failed' ? t('codeCopyFailed') : t('copyCode')
+  const label = copyStatus === 'copied' ? t(kind === 'code' ? 'codeCopied' : 'tableCopied') : copyStatus === 'failed' ? t(kind === 'code' ? 'codeCopyFailed' : 'tableCopyFailed') : t(kind === 'code' ? 'copyCode' : 'copyTable')
 
-  async function copyCode(): Promise<void> {
+  async function copyContent(): Promise<void> {
     try {
-      await navigator.clipboard.writeText(code)
+      await onCopy()
       setCopyStatus('copied')
     } catch {
       setCopyStatus('failed')
     }
   }
 
-  return <div className="markdown-code-block">
-    <pre>{children}</pre>
-    <Button
-      className="markdown-code-copy"
+  return <Button
+      className={`markdown-copy-button markdown-${kind}-copy`}
       appearance="subtle"
       size="small"
       aria-label={label}
       title={label}
-      onClick={() => void copyCode()}
+      onClick={() => void copyContent()}
     >{copyStatus === 'copied' ? (
-      <svg aria-hidden="true" viewBox="0 0 16 16" className="markdown-code-copy-icon"><path d="m3 8 3.2 3.2L13 4.5" /></svg>
+      <svg aria-hidden="true" viewBox="0 0 16 16" className="markdown-copy-icon"><path d="m3 8 3.2 3.2L13 4.5" /></svg>
     ) : copyStatus === 'failed' ? (
-      <svg aria-hidden="true" viewBox="0 0 16 16" className="markdown-code-copy-icon"><path d="M8 2.5a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11Z" /><path d="M8 5v3.5M8 10.8v.1" /></svg>
+      <svg aria-hidden="true" viewBox="0 0 16 16" className="markdown-copy-icon"><path d="M8 2.5a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11Z" /><path d="M8 5v3.5M8 10.8v.1" /></svg>
     ) : (
-      <svg aria-hidden="true" viewBox="0 0 16 16" className="markdown-code-copy-icon"><rect x="5.5" y="5.5" width="8" height="9" rx="1.5" /><path d="M10.5 3.5v-1A1.5 1.5 0 0 0 9 1H3A1.5 1.5 0 0 0 1.5 2.5v8A1.5 1.5 0 0 0 3 12h1" /></svg>
+      <svg aria-hidden="true" viewBox="0 0 16 16" className="markdown-copy-icon"><rect x="5.5" y="5.5" width="8" height="9" rx="1.5" /><path d="M10.5 3.5v-1A1.5 1.5 0 0 0 9 1H3A1.5 1.5 0 0 0 1.5 2.5v8A1.5 1.5 0 0 0 3 12h1" /></svg>
     )}</Button>
+}
+
+function MarkdownCodeBlock({ children }: { children?: ReactNode }): React.JSX.Element {
+  return <div className="markdown-code-block">
+    <pre>{children}</pre>
+    <MarkdownCopyButton kind="code" onCopy={() => navigator.clipboard.writeText(getTextContent(children))} />
+  </div>
+}
+
+function MarkdownTable({ children, markdown }: { children?: ReactNode; markdown: string }): React.JSX.Element {
+  return <div className="markdown-table-block">
+    <table>{children}</table>
+    <MarkdownCopyButton kind="table" onCopy={() => navigator.clipboard.writeText(markdown)} />
   </div>
 }
 
@@ -83,6 +93,13 @@ export function CodeReadMarkdown({ content, projectId, conversationId, messageId
       : <Markdown key={index} remarkPlugins={markdownPlugins} urlTransform={(url) => parseCodeReadReference(url) ? url : defaultUrlTransform(url)} components={{
         a: ({ href, children }) => <CodeReadLink href={href} projectId={projectId} conversationId={conversationId} messageId={messageId}>{children}</CodeReadLink>,
         pre: ({ children }) => <MarkdownCodeBlock>{children}</MarkdownCodeBlock>,
+        table: ({ children, node }) => {
+          const start = node?.position?.start.offset
+          const end = node?.position?.end.offset
+          // Copy the original source so alignment, escaping and inline Markdown remain intact.
+          if (start === undefined || end === undefined) return <table>{children}</table>
+          return <MarkdownTable markdown={block.content.slice(start, end)}>{children}</MarkdownTable>
+        },
       }}>{block.content}</Markdown>)}
   </div>
 }

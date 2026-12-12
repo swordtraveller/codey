@@ -851,7 +851,8 @@ h1 {
   font-family: Consolas, monospace;
 }
 
-.markdown-content .markdown-code-block {
+.markdown-content .markdown-code-block,
+.markdown-content .markdown-table-block {
   position: relative;
   margin: 1em 0;
 }
@@ -860,7 +861,7 @@ h1 {
   margin: 0;
 }
 
-.markdown-code-copy {
+.markdown-copy-button {
   position: absolute;
   top: 6px;
   right: 6px;
@@ -874,18 +875,20 @@ h1 {
   transition: opacity 120ms ease;
 }
 
-.markdown-code-block:hover .markdown-code-copy,
-.markdown-code-block:focus-within .markdown-code-copy {
+.markdown-code-block:hover .markdown-copy-button,
+.markdown-code-block:focus-within .markdown-copy-button,
+.markdown-table-block:hover .markdown-copy-button,
+.markdown-table-block:focus-within .markdown-copy-button {
   opacity: 1;
   pointer-events: auto;
 }
 
-.markdown-code-copy:focus-visible {
+.markdown-copy-button:focus-visible {
   opacity: 1;
   pointer-events: auto;
 }
 
-.markdown-code-copy-icon {
+.markdown-copy-icon {
   display: block;
   width: 16px;
   height: 16px;
@@ -897,7 +900,7 @@ h1 {
 }
 
 @media (hover: none) {
-  .markdown-code-copy {
+  .markdown-copy-button {
     opacity: 1;
     pointer-events: auto;
   }
