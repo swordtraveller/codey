@@ -4,10 +4,21 @@ import type { CommandExecutorRuntime } from '../src/main/command-executor'
 import type { AgentToolProvider } from '../src/main/agent-tool-provider'
 import type { RunEventPayload } from '../src/shared/task-run'
 
+// Real workers initialize their tokenizer; allow for parallel CI startup load.
+vi.setConfig({ testTimeout: 30_000 })
+
 vi.mock('electron', () => ({ app: { isPackaged: true, getPath: (name: string) => name === 'logs' ? '.agent_tmp/test-logs/task-run-agent' : '.' } }))
 vi.mock('../src/main/project-detection', () => ({
   detectProjectFolders: vi.fn(async () => []), formatProjectDetections: vi.fn(() => []),
 }))
+
+vi.mock('../src/main/context-worker-client', async (importOriginal) => {
+  const { ContextWorkerClient } = await importOriginal<typeof import('../src/main/context-worker-client')>()
+  const { createSourceContextWorker } = await import('./helpers/context-worker')
+  return { ContextWorkerClient: class extends ContextWorkerClient {
+    constructor() { super(createSourceContextWorker) }
+  } }
+})
 
 import { develop, requestCompletion } from '../src/main/agent'
 

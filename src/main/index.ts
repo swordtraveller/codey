@@ -65,7 +65,6 @@ import { readConfig, saveConfig, saveSidebarSort } from './config'
 import type { CommandExecutorRuntime, CommandReviewDecision } from './command-executor'
 import { resolveContextManagementConfig } from './context-config'
 import {
-  buildContextDebugSnapshot,
   demoteContext,
   getContextDebugOverview,
   getContextDebugRevision,
@@ -111,6 +110,7 @@ import {
   readPerformanceTraceFile,
   recordPerformanceTrace,
   setPerformanceTracingEnabled,
+  traceSynchronousOperation,
 } from './performance-trace'
 import {
   addMessage,
@@ -902,9 +902,11 @@ async function developProject(
         agentLimits,
         requestHistory,
         checkpointProgress,
-        (managed) => {
-          const snapshot = buildContextDebugSnapshot(managed, contextConfig, randomUUID(), roundId, roundCount)
-          rememberSnapshot(projectId, conversationId, snapshot, [...managed.messages, ...managed.warmMessages], managed.summaryArtifacts, managed.actions)
+        (managed, requestIndex, snapshot) => {
+          const trace = { traceId, scope: 'main' as const, projectId, conversationId,
+            data: { requestIndex, hotMessages: managed.messages.length, warmMessages: managed.warmMessages.length } }
+          traceSynchronousOperation({ ...trace, phase: 'context-snapshot-store' }, () =>
+            rememberSnapshot(projectId, conversationId, snapshot, [...managed.messages, ...managed.warmMessages], managed.summaryArtifacts, managed.actions))
         },
         {
           conversationId,
@@ -1231,12 +1233,12 @@ async function initializeContextDebugContext(
     project.knowledgeBaseSelection,
     conversation.knowledgeBaseSelection,
   ))
-  const managed = buildAgentContext(project, modelConfig, contextConfig, history, appConfig.networkAccessEnabled, {
+  const { managed, snapshot } = await buildAgentContext(project, modelConfig, contextConfig, history, appConfig.networkAccessEnabled, {
     allow: appConfig.developerMode && conversation.contextConfigOverride !== null,
     roundId: initializationRoundId,
     roundCount: initializationRoundCount,
   }, enabledSkills, enabledKnowledgeBases, conversation.hotLongTermContent ?? '')
-  const snapshot = buildContextDebugSnapshot(managed, contextConfig, randomUUID(), initializationRoundId, initializationRoundCount)
+  if (!snapshot) throw new Error('Context worker did not return a snapshot')
   rememberInitializedSnapshot(
     projectId,
     conversationId,

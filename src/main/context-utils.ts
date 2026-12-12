@@ -1,3 +1,5 @@
+import { performance } from 'node:perf_hooks'
+import { currentContextDiagnostics } from './context-diagnostics'
 import { getEncoding } from 'js-tiktoken'
 import { estimatedImageTokens } from '../shared/image-attachments'
 import { estimatedMediaAttachmentTokens } from '../shared/media-attachments'
@@ -8,35 +10,18 @@ const encoder = getEncoding('o200k_base')
 type MessageTokenCacheEntry = {
   role: ContextMessage['role']
   content: ContextMessage['content']
-  images: ContextMessage['images']
-  attachments: ContextMessage['attachments']
-  toolCalls: ContextMessage['tool_calls']
   toolCallId: ContextMessage['tool_call_id']
-  metadataSignature: string
+  extras: string
   tokens: number
 }
 
+// Bound retained text as well as entry count in long-running context workers.
+const maxCachedMessages = 16_000
+const maxCachedCharacters = 16 * 1024 * 1024
 const messageTokenCache = new Map<string, MessageTokenCacheEntry>()
-const anonymousMessageTokenCache = new WeakMap<object, number>()
-
-function messageMetadataSignature(message: ContextMessage): string {
-  return [
-    message.createdAt ?? '',
-    message.pinnedToHot ? '1' : '0',
-    message.representation ?? '',
-    message.truthRefs?.join('\u0000') ?? '',
-    message.contextLayer ?? '',
-    message.contextRegion ?? '',
-    message.contextSource ?? '',
-    message.recalledAtRoundId ?? '',
-    message.lastAccessedAt ?? '',
-    message.enteredHotAt ?? '',
-    String(message.reuseCount ?? ''),
-    message.manualContextLayer ?? '',
-    message.manualProtected ? '1' : '0',
-    message.protection ?? '',
-  ].join('\u0001')
-}
+const anonymousMessageTokenCache = new WeakMap<object, MessageTokenCacheEntry>()
+let cachedCharacters = 0
+const cacheSize = (entry: MessageTokenCacheEntry): number => (entry.content?.length ?? 0) + entry.extras.length
 
 function isContextMessage(value: unknown): value is { role: string; content: unknown; images?: unknown; attachments?: unknown; tool_calls?: unknown; tool_call_id?: unknown } {
   return Boolean(value && typeof value === 'object' && 'role' in value && 'content' in value)
@@ -57,6 +42,8 @@ function modelFacingValue(value: unknown): unknown {
   return value
 }
 export function countContextTokens(value: unknown): number {
+  const diagnostics = currentContextDiagnostics()
+  const startedAt = diagnostics ? performance.now() : 0
   let imageCount = 0
   let mediaCount = 0
   const serialized = JSON.stringify(modelFacingValue(value), (_key, item: unknown) => {
@@ -75,44 +62,45 @@ export function countContextTokens(value: unknown): number {
     }
     return item
   })
-  return encoder.encode(serialized).length + imageCount * estimatedImageTokens + mediaCount * estimatedMediaAttachmentTokens
+  try {
+    return encoder.encode(serialized).length + imageCount * estimatedImageTokens + mediaCount * estimatedMediaAttachmentTokens
+  } finally {
+    if (diagnostics) {
+      diagnostics.tokenizationCalls += 1
+      diagnostics.tokenizationMs += performance.now() - startedAt
+      diagnostics.tokenizedCharacters += serialized.length
+    }
+  }
 }
 
 /** Count one message and reuse the result while its model-facing fields stay unchanged. */
 export function countContextMessageTokens(message: ContextMessage): number {
-  const id = message.id
-  if (id) {
-    const cached = messageTokenCache.get(id)
-    if (cached
-      && cached.role === message.role
-      && cached.content === message.content
-      && cached.images === message.images
-      && cached.attachments === message.attachments
-      && cached.toolCalls === message.tool_calls
-      && cached.toolCallId === message.tool_call_id
-      && cached.metadataSignature === messageMetadataSignature(message)) {
-      return cached.tokens
-    }
-
-    const tokens = countContextTokens(message)
-    messageTokenCache.set(id, {
-      role: message.role,
-      content: message.content,
-      images: message.images,
-      attachments: message.attachments,
-      toolCalls: message.tool_calls,
-      toolCallId: message.tool_call_id,
-      metadataSignature: messageMetadataSignature(message),
-      tokens,
-    })
-    return tokens
+  const diagnostics = currentContextDiagnostics()
+  // Value comparison survives structured cloning and detects in-place changes to
+  // attachments/tool calls. Context bookkeeping never affects model-facing tokens.
+  const extras = JSON.stringify([message.images, message.attachments, message.tool_calls])
+  const cached = message.id ? messageTokenCache.get(message.id) : anonymousMessageTokenCache.get(message)
+  if (cached && cached.role === message.role && cached.content === message.content
+    && cached.toolCallId === message.tool_call_id && cached.extras === extras) {
+    if (diagnostics) diagnostics.messageCacheHits += 1
+    return cached.tokens
   }
-
-  const objectMessage = message as object
-  const cached = anonymousMessageTokenCache.get(objectMessage)
-  if (cached !== undefined) return cached
+  if (diagnostics) diagnostics.messageCacheMisses += 1
   const tokens = countContextTokens(message)
-  anonymousMessageTokenCache.set(objectMessage, tokens)
+  const entry: MessageTokenCacheEntry = { role: message.role, content: message.content, toolCallId: message.tool_call_id, extras, tokens }
+  if (message.id) {
+    if (cached) cachedCharacters -= cacheSize(cached)
+    messageTokenCache.delete(message.id)
+    messageTokenCache.set(message.id, entry)
+    cachedCharacters += cacheSize(entry)
+    while (messageTokenCache.size > maxCachedMessages || cachedCharacters > maxCachedCharacters) {
+      const oldest = messageTokenCache.keys().next().value!
+      cachedCharacters -= cacheSize(messageTokenCache.get(oldest)!)
+      messageTokenCache.delete(oldest)
+    }
+  } else {
+    anonymousMessageTokenCache.set(message, entry)
+  }
   return tokens
 }
 

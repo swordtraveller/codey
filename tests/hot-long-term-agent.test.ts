@@ -1,11 +1,22 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { defaultContextManagementConfig, defaultModelConfig, layeredStrategyPrompt, type Project } from '../src/shared/types'
 
-vi.mock('electron', () => ({ app: { isPackaged: true, getPath: () => '.' } }))
+// Real workers initialize their tokenizer; allow for parallel CI startup load.
+vi.setConfig({ testTimeout: 30_000 })
+
+vi.mock('electron', () => ({ app: { isPackaged: true, getPath: () => '.agent_tmp/test-logs/hot-long-term-agent' } }))
 vi.mock('../src/main/project-detection', () => ({
   detectProjectFolders: vi.fn(async () => []),
   formatProjectDetections: vi.fn(() => []),
 }))
+
+vi.mock('../src/main/context-worker-client', async (importOriginal) => {
+  const { ContextWorkerClient } = await importOriginal<typeof import('../src/main/context-worker-client')>()
+  const { createSourceContextWorker } = await import('./helpers/context-worker')
+  return { ContextWorkerClient: class extends ContextWorkerClient {
+    constructor() { super(createSourceContextWorker) }
+  } }
+})
 
 import { buildAgentContext, develop } from '../src/main/agent'
 import { HOT_LONG_TERM_TOOL } from '../src/main/hot-long-term'
@@ -102,12 +113,12 @@ describe('Long-term agent integration', () => {
     expect(requests[0].messages[0].content).not.toContain('Custom strategy policy')
   })
 
-  it('uses actual custom-strategy permission when deciding whether to inject Long-term context', () => {
+  it('uses actual custom-strategy permission when deciding whether to inject Long-term context', async () => {
     const customConfig = { ...contextConfig, customStrategyEnabled: true, customStrategyScript: 'script' }
-    const built = buildAgentContext(project, model, customConfig, history, false, { allow: false }, [], [], 'Durable fact')
+    const { managed: built } = await buildAgentContext(project, model, customConfig, history, false, { allow: false }, [], [], 'Durable fact')
     expect(built.messages).toContainEqual(expect.objectContaining({ content: '[Long-term context]\nDurable fact' }))
     expect(built.messages[0].content).toContain(layeredStrategyPrompt)
-    const singleLayer = buildAgentContext(project, model, { ...contextConfig, layeredEnabled: false }, history, false, undefined, [], [], 'Durable fact')
+    const { managed: singleLayer } = await buildAgentContext(project, model, { ...contextConfig, layeredEnabled: false }, history, false, undefined, [], [], 'Durable fact')
     expect(singleLayer.messages.some((message) => message.content?.startsWith('[Long-term context]'))).toBe(false)
   })
 })

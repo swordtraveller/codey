@@ -11,6 +11,7 @@ import type {
   CommandExecutionConfig,
   ContextManagementConfig,
   ContextMetrics,
+  ContextDebugSnapshot,
   DevelopmentProgressUpdate,
   DevelopmentTimelineItem,
   InstalledSkill,
@@ -21,10 +22,12 @@ import type {
   RuntimeModelConfig,
   ShellDetectionResult,
 } from '../shared/types'
-import { manageContext, type ContextMessage, type ContextResult } from './context'
+import type { ContextMessage, ContextResult } from './context'
+import { ContextWorkerClient } from './context-worker-client'
+import type { ContextWorkerInput, ContextWorkerOutput } from './context-worker-protocol'
 import { defaultStrategyPrompt, layeredStrategyPrompt, type CommandReviewStep } from '../shared/types'
 import { log } from './logger'
-import { recordPerformanceTrace } from './performance-trace'
+import { isPerformanceTracingEnabled, recordPerformanceTrace, traceSynchronousOperation } from './performance-trace'
 import { toProviderMessages } from './model-messages'
 import { truncateOutput } from './sandbox'
 import { detectProjectFolders, formatProjectDetections } from './project-detection'
@@ -756,7 +759,7 @@ export function createAgentSystemMessage(
   }
 }
 
-export function buildAgentContext(
+export async function buildAgentContext(
   project: Project,
   config: ModelConfig,
   contextConfig: ContextManagementConfig,
@@ -766,21 +769,28 @@ export function buildAgentContext(
   enabledSkills: InstalledSkill[] = [],
   enabledKnowledgeBases: KnowledgeBase[] = [],
   hotLongTermContent = '',
-): ContextResult {
+): Promise<ContextWorkerOutput> {
   const hotLongTermConfig = { ...contextConfig, customStrategyEnabled: Boolean(customStrategy?.allow && contextConfig.customStrategyEnabled) }
-  return manageContext(
-    [...withHotLongTerm(createAgentSystemMessage(project, networkAccessEnabled, hotLongTermConfig, enabledSkills, enabledKnowledgeBases), hotLongTermContent, hotLongTermConfig), ...toApiMessages(agentMessages)],
-    [...createHotLongTermTools(hotLongTermConfig), ...createKnowledgeBaseTools(enabledKnowledgeBases), ...createSkillTools(enabledSkills, project), ...createAgentTools(project, networkAccessEnabled)],
-    config,
-    contextConfig,
-    {
-      allowCustomStrategy: customStrategy?.allow,
-      latestUserMessageId: customStrategy?.latestUserMessageId,
-      roundId: customStrategy?.roundId,
-      roundCount: customStrategy?.roundCount,
-    },
-  )
+  const worker = new ContextWorkerClient()
+  try {
+    return await worker.run({
+      messages: [...withHotLongTerm(createAgentSystemMessage(project, networkAccessEnabled, hotLongTermConfig, enabledSkills, enabledKnowledgeBases), hotLongTermContent, hotLongTermConfig), ...toApiMessages(agentMessages)],
+      tools: [...createHotLongTermTools(hotLongTermConfig), ...createKnowledgeBaseTools(enabledKnowledgeBases), ...createSkillTools(enabledSkills, project), ...createAgentTools(project, networkAccessEnabled)],
+      modelConfig: config,
+      contextConfig,
+      runtime: {
+        allowCustomStrategy: customStrategy?.allow,
+        latestUserMessageId: customStrategy?.latestUserMessageId,
+        roundId: customStrategy?.roundId,
+        roundCount: customStrategy?.roundCount,
+      },
+      snapshot: { requestId: randomUUID(), roundId: customStrategy?.roundId ?? randomUUID(), roundCount: customStrategy?.roundCount ?? 0 },
+    })
+  } finally {
+    worker.dispose()
+  }
 }
+
 export async function develop(
   project: Project,
   config: RuntimeModelConfig,
@@ -788,7 +798,7 @@ export async function develop(
   agentLimits: AgentLimitsConfig,
   agentMessages: AgentContextMessage[],
   onProgress?: (update: DevelopmentProgressUpdate) => void,
-  onContextSnapshot?: (result: ContextResult) => void,
+  onContextSnapshot?: (result: ContextResult, requestIndex: number, snapshot: ContextDebugSnapshot) => void,
   runtime?: {
     conversationId: string
     projectId?: string
@@ -889,6 +899,7 @@ export async function develop(
   // limit; cleared once a later request succeeds, so only a terminal
   // overflow (no requests left) is reported as such.
   let lastOverflowCount = 0
+  const contextWorker = new ContextWorkerClient()
 
   try {
     for (let requestIndex = 0; requestIndex < agentLimits.modelRequestsPerRound; requestIndex += 1) {
@@ -917,27 +928,51 @@ export async function develop(
             ].join('\n'),
           }
         : null
+      const preparationStartedAt = isPerformanceTracingEnabled() ? performance.now() : 0
+      const tracePreparation = <T>(phase: string, operation: () => T, countTokens = false): T => traceSynchronousOperation({
+        traceId: runtime?.traceId ?? 'unknown', scope: 'agent', phase,
+        projectId: runtime?.projectId, conversationId: runtime?.conversationId,
+        data: { requestIndex, historyMessages: history.length },
+      }, operation, countTokens)
       const activeHistory = history.filter((message) => !message.id || !coldMessageIds.has(message.id))
       const systemMessages = withHotLongTerm(systemMessage, hotLongTerm.getContent(), hotLongTermConfig)
       const contextManageStartedAt = performance.now()
-      const managed = manageContext(
-        budgetWarningMessage
-      ? [...systemMessages, ...activeHistory, budgetWarningMessage]
-      : [...systemMessages, ...activeHistory],
-    tools, config, contextConfig, {
-        allowCustomStrategy: runtime?.allowCustomStrategy,
-        latestUserMessageId: runtime?.latestUserMessageId,
-        roundId: runtime?.roundId,
-        roundCount: runtime?.roundCount,
-      })
+      const workerInput: ContextWorkerInput = {
+        messages: budgetWarningMessage
+          ? [...systemMessages, ...activeHistory, budgetWarningMessage]
+          : [...systemMessages, ...activeHistory],
+        tools, modelConfig: config, contextConfig,
+        runtime: {
+          allowCustomStrategy: runtime?.allowCustomStrategy,
+          latestUserMessageId: runtime?.latestUserMessageId,
+          roundId: runtime?.roundId,
+          roundCount: runtime?.roundCount,
+        },
+        snapshot: onContextSnapshot ? { requestId: randomUUID(), roundId: runtime?.roundId ?? randomUUID(), roundCount: runtime?.roundCount ?? 0 } : undefined,
+        diagnostics: isPerformanceTracingEnabled(),
+      }
+      const prepared = await contextWorker.run(workerInput, runtime?.signal)
+      throwIfAborted(runtime?.signal)
+      const managed = prepared.managed
+      for (const timing of prepared.timings) {
+        const { stages = {}, ...tokens } = timing.diagnostics ?? {}
+        recordPerformanceTrace({
+          traceId: runtime?.traceId ?? 'unknown', scope: 'agent', phase: timing.phase,
+          projectId: runtime?.projectId, conversationId: runtime?.conversationId,
+          durationMs: timing.durationMs,
+          data: { requestIndex, execution: 'worker', ...tokens,
+            ...Object.fromEntries(Object.entries(stages).map(([phase, duration]) => ['stage_' + phase + 'Ms', duration])) },
+        })
+      }
       recordPerformanceTrace({
-        traceId: runtime?.traceId ?? 'unknown', scope: 'agent', phase: 'context-manage',
+        traceId: runtime?.traceId ?? 'unknown', scope: 'agent', phase: 'context-worker-prepare',
         projectId: runtime?.projectId, conversationId: runtime?.conversationId,
         durationMs: performance.now() - contextManageStartedAt,
         data: {
           requestIndex,
           roundCount: runtime?.roundCount ?? 0,
-          inputMessages: activeHistory.length + 1,
+          execution: 'worker',
+          inputMessages: workerInput.messages.length,
           outputMessages: managed.messages.length,
           outputTokens: managed.metrics.compressedTokens,
         },
@@ -948,24 +983,35 @@ export async function develop(
         )) {
         throw new Error('Latest user message is missing from the Hot prompt')
       }
-      for (const message of [...managed.messages, ...managed.warmMessages]) {
-        const stored = history.find((candidate) => candidate.id === message.id)
-        if (!stored) continue
-        stored.contextLayer = message.contextLayer
-        stored.contextRegion = message.contextRegion
-        stored.contextSource = message.contextSource
-        stored.pinnedToHot = message.pinnedToHot
-        stored.representation = message.representation
-        stored.truthRefs = message.truthRefs
-        stored.lastAccessedAt = message.lastAccessedAt
-        stored.enteredHotAt = message.enteredHotAt
-        stored.reuseCount = message.reuseCount
-      }
-      for (const summary of managed.summaryArtifacts) {
-        if (!summaryArtifacts.some((candidate) => candidate.id === summary.id)) summaryArtifacts.push(summary)
-        for (const id of summary.sourceMessageIds) coldMessageIds.add(id)
-      }
-      onContextSnapshot?.(managed)
+      tracePreparation('context-metadata-writeback', () => {
+        const historyById = new Map(history.map((message) => [message.id, message]))
+        for (const message of [...managed.messages, ...managed.warmMessages]) {
+          const stored = historyById.get(message.id)
+          if (!stored) continue
+          stored.contextLayer = message.contextLayer
+          stored.contextRegion = message.contextRegion
+          stored.contextSource = message.contextSource
+          stored.pinnedToHot = message.pinnedToHot
+          stored.representation = message.representation
+          stored.truthRefs = message.truthRefs
+          stored.lastAccessedAt = message.lastAccessedAt
+          stored.enteredHotAt = message.enteredHotAt
+          stored.reuseCount = message.reuseCount
+        }
+      })
+      tracePreparation('context-summary-merge', () => {
+        const summaryIds = new Set(summaryArtifacts.map((summary) => summary.id))
+        for (const summary of managed.summaryArtifacts) {
+          if (!summaryIds.has(summary.id)) {
+            summaryArtifacts.push(summary)
+            summaryIds.add(summary.id)
+          }
+          for (const id of summary.sourceMessageIds) coldMessageIds.add(id)
+        }
+      })
+      tracePreparation('context-snapshot', () => {
+        if (prepared.snapshot) onContextSnapshot?.(managed, requestIndex, prepared.snapshot)
+      })
       throwIfAborted(runtime?.signal)
       const requestMessages = managed.messages
       context = mergeContextMetrics(context, managed.metrics)
@@ -1001,6 +1047,13 @@ export async function develop(
         timeline.push(compressionItem)
         onProgress?.({ type: 'append', items: [compressionItem] })
       }
+      if (isPerformanceTracingEnabled()) recordPerformanceTrace({
+        traceId: runtime?.traceId ?? 'unknown', scope: 'agent', phase: 'context-ready',
+        projectId: runtime?.projectId, conversationId: runtime?.conversationId,
+        durationMs: performance.now() - preparationStartedAt,
+        data: { requestIndex, hotMessages: managed.messages.length, warmMessages: managed.warmMessages.length,
+          summaryArtifacts: managed.summaryArtifacts.length, preparedInputTokens: managed.metrics.compressedTokens },
+      })
       let response: ChatResponse
       try {
           response = await requestCompletion(config, requestMessages, tools, (message) => {
@@ -1290,5 +1343,7 @@ export async function develop(
       stopped,
       error: stopped ? undefined : error instanceof Error ? error.message : 'Request failed',
     }
+  } finally {
+    contextWorker.dispose()
   }
 }

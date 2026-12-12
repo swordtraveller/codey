@@ -1,3 +1,4 @@
+import { createContextStageTimer } from './context-diagnostics'
 import type { ImageAttachment } from '../shared/image-attachments'
 import type { MediaAttachment } from '../shared/media-attachments'
 import type { ContextAction, ContextManagementConfig, ContextMetrics, ContextRepresentation, ContextSummaryArtifact, ModelConfig } from '../shared/types'
@@ -263,9 +264,11 @@ function metrics(originalTokens: number, compressedTokens: number, modelConfig: 
 }
 
 function manageSingleLayer(messages: ContextMessage[], tools: object[], modelConfig: ModelConfig, contextConfig: ContextManagementConfig): ContextResult {
+  const stage = createContextStageTimer()
   const maxInputTokens = resolveMaxInputTokens(contextConfig, modelConfig.modelMaxContext, modelConfig.modelMaxOutputTokens)
   const counter = createContextTokenCounter(tools)
   const originalTokens = counter.request(messages)
+  stage('initial-count')
   let managed = messages
   let filtered = false
   let rewritten = false
@@ -327,8 +330,10 @@ function manageSingleLayer(messages: ContextMessage[], tools: object[], modelCon
       }
     }
   }
+  stage('single-compression')
   const sendable = normalizeToolCallSequence(managed)
   const compressedTokens = counter.request(sendable)
+  stage('final-count')
   return {
     messages: sendable,
     warmMessages: [],
@@ -405,6 +410,7 @@ function compressAgentUnits(
 }
 
 function manageLayered(messages: ContextMessage[], tools: object[], modelConfig: ModelConfig, contextConfig: ContextManagementConfig, runtime: ContextManagementRuntime): ContextResult {
+  const stage = createContextStageTimer()
   const totalTokens = Math.max(1, Math.floor(modelConfig.modelMaxContext))
   const counter = createContextTokenCounter(tools)
   const toolDefinitionTokens = counter.toolDefinitionTokens
@@ -415,6 +421,7 @@ function manageLayered(messages: ContextMessage[], tools: object[], modelConfig:
   const lowWatermark = Math.max(1, Math.floor(hotBudget * 0.8))
   const messageCount = (items: ContextMessage[]) => counter.messages(items)
   const originalTokens = counter.request(messages)
+  stage('initial-count')
   const now = new Date().toISOString()
   const actions: ContextAction[] = []
   const addAction = (type: ContextAction['type'], items: ContextMessage[], tokenDelta?: number): void => {
@@ -469,6 +476,7 @@ function manageLayered(messages: ContextMessage[], tools: object[], modelConfig:
     representation: message.representation ?? 'original',
     truthRefs: refsFor(message),
   })
+  stage('partition')
   const historicalHot = historical.map((message) => toHot(message))
   const currentHot = current.map((message) => toHot(message))
   let hot = [...historicalHot, ...currentHot]
@@ -486,6 +494,7 @@ function manageLayered(messages: ContextMessage[], tools: object[], modelConfig:
     warmCandidates.push(...selectedHot.map(toWarm))
     addAction('demote', selectedHot, -messageCount(selectedHot))
   }
+  stage('hot-prepare')
   const historicalCandidates = splitRounds(historicalHot)
     .flatMap((round) => {
       const { units, hasOpenTail } = splitClosedUnits(round)
@@ -517,6 +526,7 @@ function manageLayered(messages: ContextMessage[], tools: object[], modelConfig:
       tokens: messageCount(unit),
     }))
     .sort((left, right) => left.enteredHotAt - right.enteredHotAt || left.score - right.score || left.lastAccessedAt - right.lastAccessedAt || right.tokens - left.tokens)
+  stage('candidate-sort')
   const latestOnlyMessageTokens = messageCount(system) + (latestUser ? counter.message(latestUser) : 0)
   const latestOnlyLayerTokens = counter.layerBaseTokens + latestOnlyMessageTokens
   const latestOnlyRequestTokens = counter.requestBaseTokens + latestOnlyMessageTokens
@@ -583,6 +593,7 @@ function manageLayered(messages: ContextMessage[], tools: object[], modelConfig:
     }
   }
 
+  stage('hot-rebalance')
   const managed = normalizeToolCallSequence([...system, ...hot])
   let filtered = false
   let rewritten = false
@@ -592,6 +603,7 @@ function manageLayered(messages: ContextMessage[], tools: object[], modelConfig:
   const warmById = new Map<string, ContextMessage>()
   for (const message of warmCandidates) warmById.set(message.id ?? `${message.role}:${message.createdAt ?? ''}:${warmById.size}`, message)
   const orderedWarm = [...warmById.values()].sort((left, right) => messages.findIndex((message) => message.id === left.id) - messages.findIndex((message) => message.id === right.id))
+  stage('warm-sort')
   for (let index = orderedWarm.length - 1; index >= 0; index -= 1) {
     const original = orderedWarm[index]
     const prepared = toWarm(original)
@@ -631,7 +643,9 @@ function manageLayered(messages: ContextMessage[], tools: object[], modelConfig:
     addAction('summarize', [original], artifact.originalTokens - artifact.compressedTokens)
   }
 
+  stage('warm-compression')
   const compressedTokens = counter.request(managed)
+  stage('final-count')
   return {
     messages: managed,
     warmMessages,
@@ -665,11 +679,15 @@ export function manageContext(
   contextConfig: ContextManagementConfig,
   runtime: ContextManagementRuntime = {},
 ): ContextResult {
+  const stage = createContextStageTimer()
   const customMessages = applyCustomRhaiStrategy(messages, tools, modelConfig, contextConfig, runtime)
+  stage('custom-strategy')
   if (customMessages) {
     const counter = createContextTokenCounter(tools)
     const originalTokens = counter.request(messages)
+    stage('initial-count')
     const compressedTokens = counter.request(customMessages)
+    stage('custom-count')
     return {
       messages: customMessages.map((message) => ({
         ...message,

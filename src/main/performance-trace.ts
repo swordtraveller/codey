@@ -1,3 +1,5 @@
+import { performance } from 'node:perf_hooks'
+import { collectContextDiagnostics } from './context-diagnostics'
 import { app } from 'electron'
 import { appendFile, copyFile, mkdir, readFile, rename, stat, unlink } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
@@ -6,6 +8,9 @@ import type { PerformanceTraceEvent, PerformanceTraceFile, PerformanceTraceStatu
 const maxFileBytes = 10 * 1024 * 1024
 const maxRotatedFiles = 3
 
+const eventLoopSampleMs = 1000
+const eventLoopDelayThresholdMs = 100
+let eventLoopTimer: ReturnType<typeof setInterval> | undefined
 let enabled = false
 let writeQueue: Promise<void> = Promise.resolve()
 
@@ -79,7 +84,27 @@ function sanitize(event: PerformanceTraceEvent): PerformanceTraceEvent {
 }
 
 export function setPerformanceTracingEnabled(value: boolean): void {
+  if (enabled === value) return
   enabled = value
+  if (eventLoopTimer) clearInterval(eventLoopTimer)
+  eventLoopTimer = undefined
+  if (!enabled) return
+  let lastSample = performance.now()
+  let intervalStartedAt = new Date().toISOString()
+  eventLoopTimer = setInterval(() => {
+    const now = performance.now()
+    const intervalEndedAt = new Date().toISOString()
+    const delayMs = Math.max(0, now - lastSample - eventLoopSampleMs)
+    if (delayMs >= eventLoopDelayThresholdMs) {
+      recordPerformanceTrace({
+        traceId: 'main-event-loop', scope: 'main', phase: 'event-loop-delay', durationMs: delayMs,
+        data: { intervalStartedAt, intervalEndedAt, sampleIntervalMs: eventLoopSampleMs },
+      })
+    }
+    lastSample = now
+    intervalStartedAt = intervalEndedAt
+  }, eventLoopSampleMs)
+  eventLoopTimer.unref()
 }
 
 export function isPerformanceTracingEnabled(): boolean {
@@ -135,4 +160,23 @@ export async function flushPerformanceTraces(): Promise<void> {
 export async function exportPerformanceTraces(destination: string): Promise<void> {
   await flushPerformanceTraces()
   await copyFile(tracePath(), destination)
+}
+
+/** Measure synchronous preparation without collecting message text or adding work when disabled. */
+export function traceSynchronousOperation<T>(event: PerformanceTraceEvent, operation: () => T, countTokens = false): T {
+  if (!enabled) return operation()
+  const startedAt = performance.now()
+  const data = { ...event.data }
+  let succeeded = false
+  try {
+    const result = countTokens ? collectContextDiagnostics(operation, (metrics) => {
+      const { stages, ...tokens } = metrics
+      Object.assign(data, tokens)
+      for (const [phase, duration] of Object.entries(stages)) data['stage_' + phase + 'Ms'] = duration
+    }) : operation()
+    succeeded = true
+    return result
+  } finally {
+    recordPerformanceTrace({ ...event, durationMs: performance.now() - startedAt, data: { ...data, succeeded } })
+  }
 }
