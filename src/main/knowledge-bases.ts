@@ -14,10 +14,11 @@ import type {
 } from '../shared/types'
 import { defaultLocalEmbeddingModelId } from '../shared/types'
 import { sanitizeResourceSelection } from './skills'
+import { parseSrt, SubtitleParseError, type SubtitleCue } from './subtitles'
 
 export const defaultLocalEmbeddingModel = defaultLocalEmbeddingModelId
 const registryVersion = 1
-const supportedExtensions = new Set(['.txt', '.md'])
+const supportedExtensions = new Set(['.txt', '.md', '.srt'])
 const maxFiles = 5_000
 const maxFileBytes = 2 * 1024 * 1024
 const maxTotalBytes = 64 * 1024 * 1024
@@ -31,6 +32,7 @@ export type ParsedKnowledgeDocument = {
   sourcePath: string
   relativePath: string
   text: string
+  subtitles?: SubtitleCue[]
   page?: number
   slide?: number
   sheet?: string
@@ -43,6 +45,8 @@ export type RagChunk = {
   lineEnd: number
   content: string
   vector: number[]
+  subtitleStartMs?: number
+  subtitleEndMs?: number
 }
 type RagIndex = {
   version: 1
@@ -65,7 +69,7 @@ export interface LocalDocumentParser {
 
 class PlainTextParser implements LocalDocumentParser {
   supports(filePath: string): boolean {
-    return supportedExtensions.has(extname(filePath).toLowerCase())
+    return ['.txt', '.md'].includes(extname(filePath).toLowerCase())
   }
 
   async parse(filePath: string, rootPath: string): Promise<ParsedKnowledgeDocument> {
@@ -78,7 +82,24 @@ class PlainTextParser implements LocalDocumentParser {
   }
 }
 
-const documentParsers: LocalDocumentParser[] = [new PlainTextParser()]
+class SrtParser implements LocalDocumentParser {
+  supports(filePath: string): boolean {
+    return extname(filePath).toLowerCase() === '.srt'
+  }
+
+  async parse(filePath: string, rootPath: string): Promise<ParsedKnowledgeDocument> {
+    const relativePath = relative(rootPath, filePath).split(sep).join('/')
+    try {
+      const subtitles = parseSrt(await readFile(filePath))
+      return { sourcePath: filePath, relativePath, text: subtitles.map((cue) => cue.content).join('\n'), subtitles, extractionMethod: 'native' }
+    } catch (error) {
+      if (error instanceof SubtitleParseError) throw new SubtitleParseError(relativePath + ': ' + error.message)
+      throw error
+    }
+  }
+}
+
+const documentParsers: LocalDocumentParser[] = [new PlainTextParser(), new SrtParser()]
 let writeQueue = Promise.resolve()
 const refreshQueues = new Map<string, Promise<void>>()
 let knowledgeBaseRootOverride: string | null = null
@@ -247,8 +268,9 @@ export async function loadSupportedDocuments(rootPath: string): Promise<{ docume
     if (!parser) continue
     try {
       documents.push(await parser.parse(filePath, root))
-    } catch {
-      // A malformed or concurrently removed file does not invalidate the remaining knowledge base.
+    } catch (error) {
+      if (error instanceof SubtitleParseError) throw error
+      // Preserve existing handling for unreadable or concurrently removed files.
     }
   }
   return { documents, totalBytes }
@@ -261,6 +283,7 @@ function lineNumberAt(text: string, offset: number): number {
 }
 
 export function chunkDocument(document: ParsedKnowledgeDocument, targetChars = 2_200, overlapChars = 250): Omit<RagChunk, 'vector'>[] {
+  if (document.subtitles) return chunkSubtitles(document, targetChars, overlapChars)
   const text = document.text.replace(/\r\n?/g, '\n')
   const firstContentOffset = text.search(/\S/)
   if (firstContentOffset < 0) return []
@@ -287,6 +310,40 @@ export function chunkDocument(document: ParsedKnowledgeDocument, targetChars = 2
     if (end >= contentEnd) break
     start = Math.max(start + 1, end - overlapChars)
   }
+  return chunks
+}
+
+function chunkSubtitles(document: ParsedKnowledgeDocument, targetChars: number, overlapChars: number): Omit<RagChunk, 'vector'>[] {
+  const chunks: Omit<RagChunk, 'vector'>[] = []
+  let pending: Omit<RagChunk, 'vector'> | undefined
+  const flush = (): void => {
+    if (pending) chunks.push(pending)
+    pending = undefined
+  }
+  for (const cue of document.subtitles ?? []) {
+    if (cue.content.length > targetChars) {
+      flush()
+      // Only oversized cues are split; map normalized text lines back to source lines.
+      chunks.push(...chunkDocument({ ...document, subtitles: undefined, text: cue.content }, targetChars, overlapChars).map((chunk) => ({
+        ...chunk,
+        lineStart: cue.lineStart + chunk.lineStart - 1,
+        lineEnd: cue.lineStart + chunk.lineEnd - 1,
+        subtitleStartMs: cue.subtitleStartMs,
+        subtitleEndMs: cue.subtitleEndMs,
+      })))
+      continue
+    }
+    if (pending && pending.content.length + 1 + cue.content.length > targetChars) flush()
+    if (!pending) {
+      pending = { relativePath: document.relativePath, ...cue }
+    } else {
+      pending.content += '\n' + cue.content
+      pending.lineEnd = cue.lineEnd
+      pending.subtitleStartMs = Math.min(pending.subtitleStartMs!, cue.subtitleStartMs)
+      pending.subtitleEndMs = Math.max(pending.subtitleEndMs!, cue.subtitleEndMs)
+    }
+  }
+  flush()
   return chunks
 }
 
@@ -643,7 +700,7 @@ function normalizedLimit(limit: number | undefined): number {
   return Math.max(1, Math.min(maximumSearchLimit, Number.isFinite(limit) ? Math.floor(limit!) : defaultSearchLimit))
 }
 
-async function searchWithRipgrep(knowledgeBase: KnowledgeBase, query: string, limit: number, signal?: AbortSignal): Promise<KnowledgeBaseSearchResult[]> {
+async function searchPlainTextWithRipgrep(knowledgeBase: KnowledgeBase, query: string, limit: number, signal?: AbortSignal): Promise<KnowledgeBaseSearchResult[]> {
   return new Promise((resolvePromise, reject) => {
     const args = ['--json', '--line-number', '--no-heading', '--color', 'never', '--fixed-strings', '--glob', '*.txt', '--glob', '*.TXT', '--glob', '*.md', '--glob', '*.MD', '--max-count', String(limit), '--', query, knowledgeBase.source.path]
     const child = spawn(resolveUnpackedExecutablePath(rgPath), args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
@@ -708,6 +765,40 @@ async function searchWithRipgrep(knowledgeBase: KnowledgeBase, query: string, li
   })
 }
 
+async function searchWithRipgrep(knowledgeBase: KnowledgeBase, query: string, limit: number, signal?: AbortSignal): Promise<KnowledgeBaseSearchResult[]> {
+  const deadline = Date.now() + searchTimeoutMs
+  const checkSearch = (): void => {
+    if (signal?.aborted) throw new Error('Knowledge base search was stopped')
+    if (Date.now() >= deadline) throw new Error('Knowledge base search timed out')
+  }
+  checkSearch()
+  const results = await searchPlainTextWithRipgrep(knowledgeBase, query, limit, signal)
+  if (results.length >= limit) return results
+  // Search cleaned subtitle bodies literally, retaining complete cues and source positions.
+  // Raw rg matches would also search timestamps/tags and miss text spanning styling tags.
+  const { files } = await scanSupportedFiles(knowledgeBase.source.path)
+  const parser = new SrtParser()
+  for (const filePath of files) {
+    checkSearch()
+    if (!parser.supports(filePath)) continue
+    let document: ParsedKnowledgeDocument
+    try {
+      document = await parser.parse(filePath, knowledgeBase.source.path)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue
+      throw error
+    }
+    checkSearch()
+    for (const cue of document.subtitles ?? []) {
+      if (!cue.content.includes(query)) continue
+      results.push({ knowledgeBaseId: knowledgeBase.id, knowledgeBaseName: knowledgeBase.name, sourcePath: filePath, relativePath: document.relativePath, ...cue })
+      if (results.length >= limit) return results
+    }
+  }
+  checkSearch()
+  return results
+}
+
 async function searchWithRag(knowledgeBase: KnowledgeBase, query: string, limit: number, signal?: AbortSignal): Promise<KnowledgeBaseSearchResult[]> {
   if (signal?.aborted) throw new Error('Knowledge base search was stopped')
   const index = await readRagIndex(knowledgeBase)
@@ -728,6 +819,7 @@ async function searchWithRag(knowledgeBase: KnowledgeBase, query: string, limit:
       lineStart: chunk.lineStart,
       lineEnd: chunk.lineEnd,
       content: chunk.content,
+      ...(chunk.subtitleStartMs === undefined ? {} : { subtitleStartMs: chunk.subtitleStartMs, subtitleEndMs: chunk.subtitleEndMs }),
       score,
     }))
 }
@@ -778,7 +870,7 @@ export function createKnowledgeBaseTools(knowledgeBases: KnowledgeBase[]): objec
 export function knowledgeBaseInstructions(knowledgeBases: KnowledgeBase[]): string {
   if (knowledgeBases.length === 0) return ''
   const list = knowledgeBases.map((item) => `- ${item.name} (${item.id}, mode: ${item.mode})`).join('\n')
-  return `The user explicitly enabled these local knowledge bases for this request:\n${list}\nUse search_knowledge_bases when their contents are relevant. You cannot enable, disable, create, remove, or change a knowledge base or its search mode.`
+  return `The user explicitly enabled these local knowledge bases for this request:\n${list}\nUse search_knowledge_bases when their contents are relevant. Subtitle results include subtitleStartMs/subtitleEndMs (milliseconds) and original file line ranges; cite these when referring to subtitle passages. You cannot enable, disable, create, remove, or change a knowledge base or its search mode.`
 }
 
 export async function runKnowledgeBaseTool(knowledgeBases: KnowledgeBase[], toolCall: { function: { name: string; arguments: string } }, signal?: AbortSignal): Promise<string | undefined> {

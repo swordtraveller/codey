@@ -425,6 +425,9 @@ export type KnowledgeBase = {
 }
 
 export type KnowledgeBaseSearchResult = {
+  /** Subtitle time range in milliseconds, when the source is SRT. */
+  subtitleStartMs?: number
+  subtitleEndMs?: number
   knowledgeBaseId: string
   knowledgeBaseName: string
   sourcePath: string

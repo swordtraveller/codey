@@ -100,20 +100,48 @@ describe('performance analytics', () => {
   })
 })
 
-// Real error wording with all provider/model names and branding removed.
+// Observed errors and supported keyword variants, without provider/model branding.
 const billingErrors = [
   '用户额度不足, 剩余额度: ＄-1.093766',
   '当前凭证的可用额度已用完。 原因：该 API 令牌设置了额度上限，且已全部用完；这与账户总余额是否充足无关。 解决方案：请补充可用额度或改用可用凭证。',
   '预扣费额度失败, 用户剩余额度: ＄0.009636, 需要预扣费额度: ＄0.122168',
   'token quota is not enough, token remain quota: ＄0.010000, need quota: ＄0.026030',
+  '请求失败：{"code":"INSUFFICIENT_BALANCE","message":"可用余额不足，请到网站充值后再试。如有请求正在运行，也可等它结束后再试。"}',
+  '可用余额不足，请充值后再试',
+  '余额: 不足',
+  'INSUFFICIENT_BALANCE',
+  'insufficient-balance',
+  'INSUFFICIENT_QUOTA',
+  'Balance is not enough',
+  'Available BALANCE is INSUFFICIENT',
+  'Not enough account balance',
+  'quota is not enough',
+  'Insufficient available quota',
+  'Not enough credits',
+  'Insufficient funds',
 ]
 const otherErrors = [
-  undefined, '', 'HTTP 402', 'HTTP 429', 'insufficient_quota', 'quota_exceeded',
+  undefined, '', 'HTTP 402', 'HTTP 429', 'quota_exceeded',
   'Rate limit exceeded: tokens per minute', 'RESOURCE_EXHAUSTED: daily quota exceeded',
   '请求频率超限，请稍后重试', '上下文 token 超限', 'Invalid API key', 'Request timed out',
   'token quota is not enough, token remain quota: 10, need quota: 26',
   '预扣费额度失败: 服务暂时不可用', '用户额度不足检查失败: 网络错误',
   'token quota is not enough, token remain quota: $1.00, need quota: $0.20',
+  'Balance check failed: network error',
+  'Insufficient permissions',
+  'Account balance is sufficient, but context quota is insufficient',
+  '余额充足，但是上下文额度不足',
+  'Balance is sufficient; insufficient permissions',
+  'Not insufficient balance',
+  '并非余额不足，而是网络错误',
+  'TOKEN_QUOTA_INSUFFICIENT',
+  'Context quota is not enough',
+  'Insufficient daily quota',
+  'Request quota is insufficient',
+  'Insufficient quota for requests per minute',
+  '上下文额度不足',
+  '每分钟请求额度不足',
+  'unbalanced request with insufficient permissions',
 ]
 describe('billing quota exclusions', () => {
   it.each(billingErrors)('recognizes an observed billing error: %s', (reason) => {
@@ -132,7 +160,7 @@ describe('billing quota exclusions', () => {
     const before = structuredClone(events)
     const baseline = aggregateModelCallEvents(fixtures(), { dimension })
     const result = aggregateModelCallEvents(events, { dimension })
-    expect(result).toMatchObject({ totalCalls: 4, excludedQuotaCalls: 4, skippedCalls: 0, rows: baseline.rows })
+    expect(result).toMatchObject({ totalCalls: 4, excludedQuotaCalls: billingErrors.length, skippedCalls: 0, rows: baseline.rows })
     expect(events).toEqual(before)
   })
   it('deduplicates exclusions, filters dates and counts legacy quota failures separately from missing timing', () => {

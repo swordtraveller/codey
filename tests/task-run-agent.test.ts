@@ -4,10 +4,21 @@ import type { CommandExecutorRuntime } from '../src/main/command-executor'
 import type { AgentToolProvider } from '../src/main/agent-tool-provider'
 import type { RunEventPayload } from '../src/shared/task-run'
 
+// Real workers initialize their tokenizer; allow for parallel CI startup load.
+vi.setConfig({ testTimeout: 30_000 })
+
 vi.mock('electron', () => ({ app: { isPackaged: true, getPath: (name: string) => name === 'logs' ? '.agent_tmp/test-logs/task-run-agent' : '.' } }))
 vi.mock('../src/main/project-detection', () => ({
   detectProjectFolders: vi.fn(async () => []), formatProjectDetections: vi.fn(() => []),
 }))
+
+vi.mock('../src/main/context-worker-client', async (importOriginal) => {
+  const { ContextWorkerClient } = await importOriginal<typeof import('../src/main/context-worker-client')>()
+  const { createSourceContextWorker } = await import('./helpers/context-worker')
+  return { ContextWorkerClient: class extends ContextWorkerClient {
+    constructor() { super(createSourceContextWorker) }
+  } }
+})
 
 import { develop, requestCompletion } from '../src/main/agent'
 
@@ -280,5 +291,78 @@ describe('audit identity after main-model failover', () => {
     expect(result.error).toBeUndefined()
     expect(execute).toHaveBeenCalledOnce()
     expect(commandRuntime.sessionModelName).toBe('backup')
+  })
+})
+
+
+describe('unresponsive model transport cancellation', () => {
+  afterEach(() => vi.useRealTimers())
+
+  it('stops a fetch that ignores abort and consumes its late response without publishing', async () => {
+    const controller = new AbortController()
+    let resolve!: (response: Response) => void
+    const fetchMock = vi.fn(() => new Promise<Response>((done) => { resolve = done }))
+    vi.stubGlobal('fetch', fetchMock)
+    const update = vi.fn()
+    const events: RunEventPayload[] = []
+    const pending = requestCompletion(model, history, [], update, controller.signal,
+      { onRunEvent: async (event) => { events.push(event) } })
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledOnce())
+    const rejected = expect(pending).rejects.toThrow('Operation stopped')
+    controller.abort()
+    await rejected
+    const cancel = vi.fn()
+    resolve(new Response(new ReadableStream({ cancel })))
+    await vi.waitFor(() => expect(cancel).toHaveBeenCalledOnce())
+    expect(update).not.toHaveBeenCalled()
+    expect(events.at(-1)).toMatchObject({ phase: 'failed', reason: 'Operation stopped' })
+    expect(fetchMock).toHaveBeenCalledOnce()
+  })
+
+  it.each(['text/event-stream', 'application/json'])('stops a stalled %s response body', async (contentType) => {
+    const controller = new AbortController()
+    const cancel = vi.fn()
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(new ReadableStream({ cancel }),
+      { headers: { 'content-type': contentType } })))
+    const pending = requestCompletion(model, history, [], undefined, controller.signal)
+    const rejected = expect(pending).rejects.toThrow('Operation stopped')
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    controller.abort()
+    await rejected
+    expect(cancel).toHaveBeenCalledOnce()
+  })
+
+  it('times out a stuck stream and fails over exactly once without waiting for transport abort', async () => {
+    vi.useFakeTimers()
+    const cancel = vi.fn()
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(new ReadableStream({ cancel }), { headers: { 'content-type': 'text/event-stream' } }))
+      .mockResolvedValueOnce(response({ content: 'Recovered' }))
+    vi.stubGlobal('fetch', fetchMock)
+    const events: RunEventPayload[] = []
+    const pending = requestCompletion({ ...model, retriesPerModel: 0,
+      chain: [model.chain[0], { ...model.chain[0], modelId: 'backup', label: 'backup' }] }, history, [], undefined, undefined,
+      { onRunEvent: async (event) => { events.push(event) } })
+    await vi.advanceTimersByTimeAsync(180_001)
+    expect((await pending).choices?.[0]?.message?.content).toBe('Recovered')
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(cancel).toHaveBeenCalledOnce()
+    expect(events.filter((event) => event.type === 'model-call').map((event) => event.phase)).toEqual(['started', 'failed', 'started', 'finished'])
+  })
+
+  it('retains partial text in the final result and context when stopped mid-stream', async () => {
+    const controller = new AbortController()
+    const cancel = vi.fn()
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(new ReadableStream({
+      start(stream) { stream.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"Saved partial reply"}}]}\n\n')) }, cancel,
+    }), { headers: { 'content-type': 'text/event-stream' } })))
+    const result = await develop(project, model, contextConfig,
+      { modelRequestsPerRound: 3, toolCallsPerRequest: 4 }, history,
+      (update) => { if (update.type === 'replace-stream') controller.abort() }, undefined,
+      { conversationId: 'conversation', signal: controller.signal })
+    expect(result.stopped).toBe(true)
+    expect(result.timeline).toContainEqual({ type: 'block', block: { type: 'content', content: 'Saved partial reply' } })
+    expect(result.agentMessages.at(-1)).toMatchObject({ role: 'assistant', content: 'Saved partial reply' })
+    expect(cancel).toHaveBeenCalledOnce()
   })
 })

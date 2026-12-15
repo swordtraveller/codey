@@ -41,6 +41,19 @@ describe('performance analytics journal reader', () => {
     mocks.projects.mockResolvedValue([])
     expect(await getPerformanceAnalytics()).toMatchObject({ totalCalls: 0, skippedJournals: 0, rows: [] })
   })
+  it('excludes persisted insufficient-balance errors without excluding reported usage', async () => {
+    mocks.projects.mockResolvedValue([{ id: 'project', conversations: [{ id: 'valid' }] }])
+    const path = join(directory, 'valid.jsonl')
+    const journal = await TaskRunJournal.open(path)
+    await journal.append('run', { type: 'model-call', phase: 'failed', callId: 'balance-call', requestIndex: 1,
+      model: 'example', provider: 'Provider', durationMs: 10,
+      reason: '请求失败：{"code":"INSUFFICIENT_BALANCE","message":"可用余额不足，请到网站充值后再试。"}',
+      usage: { source: 'provider', inputTokens: 12, outputTokens: 3 } })
+    const before = await readFile(path, 'utf8')
+    expect(await getPerformanceAnalytics()).toMatchObject({ totalCalls: 0, excludedQuotaCalls: 1, rows: [] })
+    expect(await getUsageAnalytics({ days: 'all' })).toMatchObject({ totals: { calls: 1, totalTokens: 15 } })
+    expect(await readFile(path, 'utf8')).toBe(before)
+  })
   it('rejects invalid IPC filters before reading history', async () => {
     await expect(getPerformanceAnalytics({ dimension: 'bad' as never })).rejects.toThrow('dimension')
     expect(mocks.projects).not.toHaveBeenCalled()

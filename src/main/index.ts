@@ -1,3 +1,6 @@
+import { RunCheckpoint, removeRunSnapshot, snapshotMessages } from './run-checkpoint'
+import { finishConversationRun, runCheckpointPath } from './workspace'
+import { abortable } from './abortable'
 import { modelReadinessIssue, modelReadinessMessage } from '../shared/model-readiness'
 import { recoverModelReferenceUpdate } from './model-reference-update'
 import type { ModelReferenceReplacements } from '../shared/model-deletion'
@@ -6,6 +9,7 @@ import { randomUUID } from 'node:crypto'
 import { access, appendFile } from 'node:fs/promises'
 import { registerMessageNavigation } from './message-navigation-window'
 import { registerCodeReadingWindow } from './code-reading-window'
+import { registerExternalLinkNavigation } from './external-link-navigation'
 import { captureCodeReadSnapshots, getCodeReadSnapshot } from './code-reading'
 import { getConversationNavigation } from './workspace'
 import { app, BrowserWindow, dialog, ipcMain, Menu, net, powerSaveBlocker, shell, type Display, type NativeImage, type WebContents } from 'electron'
@@ -14,7 +18,6 @@ import { join } from 'node:path'
 import type {
   AgentLimitsConfig,
   AppConfig,
-  AssistantMessageBlock,
   CommandApprovalMemory,
   CommandApprovalRequest,
   CommandApprovalResponse,
@@ -62,7 +65,6 @@ import { readConfig, saveConfig, saveSidebarSort } from './config'
 import type { CommandExecutorRuntime, CommandReviewDecision } from './command-executor'
 import { resolveContextManagementConfig } from './context-config'
 import {
-  buildContextDebugSnapshot,
   demoteContext,
   getContextDebugOverview,
   getContextDebugRevision,
@@ -108,10 +110,10 @@ import {
   readPerformanceTraceFile,
   recordPerformanceTrace,
   setPerformanceTracingEnabled,
+  traceSynchronousOperation,
 } from './performance-trace'
 import {
   addMessage,
-  addModelRequestEvent,
   addMessageImmediately,
   addProjectFolder,
   createConversation,
@@ -145,7 +147,6 @@ import {
   setProjectSkillSelection,
   setProjectKnowledgeBaseSelection,
   updateConversationAgentMessages,
-  updateConversationTurn,
   taskRunJournalPath,
 } from './workspace'
 import { resolveCommandExecutionConfig } from './command-execution-config'
@@ -367,11 +368,14 @@ const toolReturnsNotes: Record<string, string> = {
   layered_context_hot_long_term_update: 'JSON {ok, changed, tokens, tokenBudget}; tokens include the Long-term message wrapper and count toward Hot. Errors leave the previous content unchanged and oversize errors include attemptedTokens.',
   web_search: 'JSON array of {title, url, snippet} results.',
   web_open: 'The page text content.',
+  docker_info: 'JSON with daemon availability, enabled interpreters, local images, mountable folder IDs, reusable environments, and their writable container scratch path.',
+  docker_request: 'JSON with environment_id, image, status, mounted folder IDs, working directory, and writable container scratch_path for generated files.',
+  docker_stop: 'JSON with environment_id, stopped status and reusable flag; installed tools remain available.',
   git_status: 'The concise working tree and staging status.',
   git_diff: 'The unstaged or staged diff text.',
   git_add: 'Confirmation with the staged paths.',
   git_unstage: 'Confirmation with the unstaged paths.',
-  git_commit: 'The commit result with the new commit id.',
+  git_commit: 'The commit or amended-commit result with the new commit id.',
   git_log: 'Recent commits with hash, author, date, and message.',
   git_get_current_branch: 'The branch name or a detached-HEAD report.',
   command_run: 'JSON {ok, output} with truncated stdout/stderr sections.',
@@ -390,7 +394,7 @@ const toolReturnsNotes: Record<string, string> = {
 }
 
 /** Hidden-toolset membership by tool-name prefix; prefixes are unique per
- *  toolset (python_/node_/frontend_/git_) and stable in createAgentTools. */
+ *  toolset (python_/node_/frontend_/git_/docker_) and stable in createAgentTools. */
 /** Toolset membership by tool-name prefix; prefixes are unique per toolset
  *  and stable in createAgentTools. Every tool follows `<toolset>_<action>`
  *  except the find_hidden_toolset meta tool. */
@@ -406,6 +410,7 @@ const toolsetByPrefix: Array<{ prefix: string; toolset: string; hidden: boolean 
   { prefix: 'node_', toolset: 'node', hidden: true },
   { prefix: 'frontend_', toolset: 'frontend', hidden: true },
   { prefix: 'git_', toolset: 'git', hidden: true },
+  { prefix: 'docker_', toolset: 'docker', hidden: true },
 ]
 
 /** Builds the read-only tool help snapshot from live built-in definitions and
@@ -435,7 +440,7 @@ async function buildToolHelpSnapshot(projectRoot?: string): Promise<ToolHelpSnap
     null,
     // Show every hidden-toolset tool as well — the help viewer documents the
     // full catalog regardless of what the current conversation unlocked.
-    ['python', 'node', 'frontend', 'git'],
+    ['python', 'node', 'frontend', 'git', 'docker'],
   )] as Array<{
     function: { name?: string; description?: string; parameters?: unknown }
   }>
@@ -836,6 +841,13 @@ async function developProject(
   // The latest message is supplied directly to context reads below, so no
   // context-store write needs to delay the first model request.
 
+  const checkpointPath = runCheckpointPath(projectId, conversationId)
+  const checkpoint = new RunCheckpoint(checkpointPath, runId, userMessageId,
+    (error) => log.error('conversation.checkpoint.failed', { projectId, conversationId, error }))
+  const checkpointProgress = (update: DevelopmentProgressUpdate): void => {
+    checkpoint.update(update)
+    onProgress?.(update)
+  }
   let runStarted = false
   let runFinished = false
   try {
@@ -889,10 +901,12 @@ async function developProject(
         contextConfig,
         agentLimits,
         requestHistory,
-        onProgress,
-        (managed) => {
-          const snapshot = buildContextDebugSnapshot(managed, contextConfig, randomUUID(), roundId, roundCount)
-          rememberSnapshot(projectId, conversationId, snapshot, [...managed.messages, ...managed.warmMessages], managed.summaryArtifacts, managed.actions)
+        checkpointProgress,
+        (managed, requestIndex, snapshot) => {
+          const trace = { traceId, scope: 'main' as const, projectId, conversationId,
+            data: { requestIndex, hotMessages: managed.messages.length, warmMessages: managed.warmMessages.length } }
+          traceSynchronousOperation({ ...trace, phase: 'context-snapshot-store' }, () =>
+            rememberSnapshot(projectId, conversationId, snapshot, [...managed.messages, ...managed.warmMessages], managed.summaryArtifacts, managed.actions))
         },
         {
           conversationId,
@@ -912,7 +926,11 @@ async function developProject(
           mcpProvider,
           todoProvider: createTodoToolProvider(journal, runId, taskId),
           dagProvider: createDagToolProvider(journal, runId, taskId),
-          onRunEvent: async (payload) => { await journal.append(runId, payload) },
+          onRunEvent: async (payload) => {
+            await checkpoint.flush()
+            await journal.append(runId, payload)
+          },
+          onCheckpoint: (messages, modelId) => checkpoint.saveContext(messages, modelId),
           hotLongTermContent: conversation.hotLongTermContent ?? '',
           onHotLongTermUpdated: async (content: string) => {
             project = await updateConversationHotLongTermContent(projectId, conversationId, content)
@@ -929,7 +947,14 @@ async function developProject(
         appConfig.networkAccessEnabled,
       )
     } finally {
-      await mcpProvider.close?.()
+      // Resource cleanup must not prevent persisting the turn or releasing the UI.
+      if (mcpProvider.close) {
+        const cleanup = new AbortController()
+        const timer = setTimeout(() => cleanup.abort(), 3000)
+        try { await abortable(Promise.resolve().then(() => mcpProvider.close!()), cleanup.signal) }
+        catch (error) { log.warn('mcp.close.failed', { projectId, conversationId, error }) }
+        finally { clearTimeout(timer) }
+      }
     }
     project = await saveConversationContext(
       projectId,
@@ -944,30 +969,6 @@ async function developProject(
     } catch (error) {
       log.warn('context.debug.persist.failed', error)
     }
-    let pendingBlocks: AssistantMessageBlock[] = []
-    const savePendingBlocks = async (): Promise<void> => {
-      if (pendingBlocks.length === 0) return
-      const messageBlocks = pendingBlocks
-      const content = messageBlocks
-        .filter((block) => block.type === 'content')
-        .map((block) => block.content)
-        .join('\n\n')
-      pendingBlocks = []
-      const assistantMessageId = randomUUID()
-      project = await addMessage(projectId, conversationId, 'assistant', content, messageBlocks, undefined, undefined, undefined, undefined, undefined, undefined, assistantMessageId, new Date(startedAt).toISOString())
-      await captureCodeReadSnapshots(project, conversationId, assistantMessageId, content)
-    }
-    for (const item of result.timeline) {
-      if (item.type === 'block') {
-        pendingBlocks.push(item.block)
-        continue
-      }
-      await savePendingBlocks()
-      project = item.type === 'compression'
-        ? await addMessage(projectId, conversationId, 'assistant', '', undefined, item.compression)
-        : await addModelRequestEvent(projectId, conversationId, item.event)
-    }
-    await savePendingBlocks()
     const turn: ConversationTurnRecord = {
       runId, taskId, continuedFromRunId,
       startedAt,
@@ -975,9 +976,21 @@ async function developProject(
       result: result.stopped ? 'stopped' : result.error ? (/timed out|timeout/i.test(result.error) ? 'timeout' : 'other') : 'normal',
       error: result.stopped ? undefined : result.error,
     }
-    project = await updateConversationTurn(projectId, conversationId, userMessageId, turn)
+    const finalSnapshot = {
+      version: 1 as const, runId, userMessageId, updatedAt: turn.endedAt!, revision: 0,
+      state: { timeline: result.timeline, streamingBlocks: [] },
+      messages: result.agentMessages, lastUsedModelId: result.lastUsedModelId,
+    }
+    await checkpoint.saveContext(result.agentMessages, result.lastUsedModelId)
+    await checkpoint.close()
+    project = await finishConversationRun(projectId, conversationId, finalSnapshot, turn)
+    runFinished = true
     await journal.append(runId, { type: 'run-finished', status: result.stopped ? 'stopped' : result.error ? 'failed' : 'normal', error: result.error })
     runFinished = true
+    await removeRunSnapshot(checkpointPath).catch((error) => log.warn('conversation.checkpoint.cleanup-failed', error))
+    for (const message of snapshotMessages(finalSnapshot)) {
+      if (message.content) await captureCodeReadSnapshots(project, conversationId, message.id, message.content)
+    }
     recordPerformanceTrace({
       traceId, scope: 'main', phase: 'develop-total', projectId, conversationId,
       durationMs: performance.now() - totalStartedAt,
@@ -1010,10 +1023,11 @@ async function developProject(
           .catch((journalError) => log.error('task-run.finish.write-failed', journalError))
       }
       try {
-        project = await updateConversationTurn(projectId, conversationId, userMessageId, {
+        await checkpoint.close().catch((checkpointError) => log.error('conversation.checkpoint.failed', checkpointError))
+        project = await finishConversationRun(projectId, conversationId, checkpoint.current(), {
           runId, taskId, continuedFromRunId, startedAt, endedAt: Date.now(),
           result: signal?.aborted ? 'stopped' : 'other', error: message,
-        })
+        }, true)
         onProjectUpdated?.(project)
       } catch (persistError) {
         log.error('task-run.turn.write-failed', persistError)
@@ -1094,6 +1108,7 @@ function createMainWindow(): void {
       preload: join(__dirname, '../preload/index.js'),
     },
   })
+  registerExternalLinkNavigation(window.webContents)
   mainWindow = window
   notificationManager.setMainWindow(window)
   const webContentsId = window.webContents.id
@@ -1218,12 +1233,12 @@ async function initializeContextDebugContext(
     project.knowledgeBaseSelection,
     conversation.knowledgeBaseSelection,
   ))
-  const managed = buildAgentContext(project, modelConfig, contextConfig, history, appConfig.networkAccessEnabled, {
+  const { managed, snapshot } = await buildAgentContext(project, modelConfig, contextConfig, history, appConfig.networkAccessEnabled, {
     allow: appConfig.developerMode && conversation.contextConfigOverride !== null,
     roundId: initializationRoundId,
     roundCount: initializationRoundCount,
   }, enabledSkills, enabledKnowledgeBases, conversation.hotLongTermContent ?? '')
-  const snapshot = buildContextDebugSnapshot(managed, contextConfig, randomUUID(), initializationRoundId, initializationRoundCount)
+  if (!snapshot) throw new Error('Context worker did not return a snapshot')
   rememberInitializedSnapshot(
     projectId,
     conversationId,
@@ -1674,6 +1689,7 @@ app.whenReady().then(async () => {
   ipcMain.handle('development:stop', (_event, projectId: string, conversationId: string) => {
     const controller = conversationControllers.get(conversationKey(projectId, conversationId))
     if (!controller) return false
+    log.debug('conversation.stop.requested', { projectId, conversationId })
     controller.abort()
     return true
   })

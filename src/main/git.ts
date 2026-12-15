@@ -241,7 +241,8 @@ export async function gitCommit(
   workspaceRoot: string,
   message: string,
   signal?: AbortSignal,
-): Promise<{ success: true; commit: string; output: string }> {
+  amend = false,
+): Promise<{ success: true; commit: string; output: string; amended: boolean }> {
   const normalizedMessage = message.trim()
   if (!normalizedMessage || normalizedMessage.length > 5_000) {
     throw new Error('message must contain between 1 and 5000 characters')
@@ -257,15 +258,25 @@ export async function gitCommit(
   if (staged.exitCode === 0) {
     throw new Error('Cannot create a commit because the staging area is empty')
   }
+  if (amend) {
+    const upstream = await runGit(root, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}'], [0, 128], gitTimeoutMs, signal)
+    if (upstream.exitCode === 0) {
+      const published = await runGit(root, ['merge-base', '--is-ancestor', 'HEAD', upstream.stdout.trim()], [0, 1], gitTimeoutMs, signal)
+      if (published.exitCode === 0) {
+        throw new Error('Refusing to amend a commit already contained in the upstream branch. Create a new commit or explicitly rewrite history outside Codey.')
+      }
+    }
+  }
+  const commitArgs = amend ? ['commit', '--amend'] : ['commit']
   const result = await runGit(
     root,
-    ['-c', 'core.hooksPath=.agent_tmp/disabled-git-hooks', 'commit', '--no-gpg-sign', '--no-verify', '-m', normalizedMessage],
+    ['-c', 'core.hooksPath=.agent_tmp/disabled-git-hooks', ...commitArgs, '--no-gpg-sign', '--no-verify', '-m', normalizedMessage],
     [0],
     gitCommitTimeoutMs,
     signal,
   )
   const commit = (await runGit(root, ['rev-parse', 'HEAD'], [0], gitTimeoutMs, signal)).stdout.trim()
-  return { success: true, commit, output: result.stdout.trimEnd() }
+  return { success: true, commit, output: result.stdout.trimEnd(), amended: amend }
 }
 
 export async function gitLog(

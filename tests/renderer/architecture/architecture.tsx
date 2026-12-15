@@ -33,6 +33,44 @@ async function render(saved = true, value = content) {
 }
 async function runTests() {
   await setAppLanguage('zh-CN')
+  let copiedText = ''
+  let failText = false
+  const clipboardDescriptor = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
+    writeText: async (value: string) => { if (failText) throw Error('Clipboard denied'); copiedText = value },
+  } })
+  try {
+    const tableMarkdown = '| Name | Value | Empty |\n| :--- | ---: | --- |\n| **bold** | `a\\|b` | |\n| [link](https://example.com) | 中文 | |'
+    const secondTable = '| Other | Count |\n| --- | --- |\n| *second* | 2 |'
+    await render(true, '# Before\n\n' + tableMarkdown + '\n\nBetween tables\n\n' + secondTable + '\n\nAfter')
+    const buttons = document.querySelectorAll<HTMLButtonElement>('.markdown-table-copy')
+    assert(buttons.length === 2, 'Each GFM table has an independent copy button')
+    assert(buttons[0].getAttribute('title') === '复制表格', 'Table copy label is localized')
+    assert(getComputedStyle(buttons[0]).position === 'absolute', 'Copy button does not reserve a blank header row')
+    await act(async () => buttons[0].click())
+    assert(String(copiedText) === tableMarkdown, 'Table copy preserves original Markdown, alignment, inline formatting, empty cells, Unicode and escaped pipes')
+    assert(buttons[0].getAttribute('title') === '已复制' && buttons[1].getAttribute('title') === '复制表格', 'Copy feedback is per table')
+    await act(async () => buttons[1].click())
+    assert(String(copiedText) === secondTable, 'Each button copies only its own table source without surrounding prose')
+    failText = true
+    await act(async () => buttons[1].click())
+    assert(buttons[1].getAttribute('title') === '复制失败', 'Clipboard failure is visible')
+    failText = false
+    await act(async () => { await setAppLanguage('en') })
+    assert(buttons[1].getAttribute('title') === 'Copy failed', 'Failure feedback supports English')
+    await render(true, 'ordinary | text\n\n```text\n| Name | Value |\n| --- | --- |\n```')
+    assert(!document.querySelector('.markdown-table-copy'), 'Plain pipes and fenced examples do not receive table buttons')
+    const codeCopy = document.querySelector<HTMLButtonElement>('.markdown-code-copy')!
+    assert(codeCopy.title === 'Copy code', 'Code copy remains localized')
+    await act(async () => codeCopy.click())
+    assert(String(copiedText) === '| Name | Value |\n| --- | --- |\n', 'Code copying retains original contents')
+    await render(true, tableMarkdown)
+    assert(document.querySelector<HTMLButtonElement>('.markdown-table-copy')?.title === 'Copy table', 'Table copy supports English')
+  } finally {
+    if (clipboardDescriptor) Object.defineProperty(navigator, 'clipboard', clipboardDescriptor)
+    else Reflect.deleteProperty(navigator, 'clipboard')
+    await act(async () => { await setAppLanguage('zh-CN') })
+  }
   await render()
   assert(document.querySelectorAll('.architecture-node').length === 5, 'All architecture nodes must render')
   assert(document.querySelectorAll('.architecture-panel svg marker').length === 1, 'Arrow marker is present')
