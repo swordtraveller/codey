@@ -465,6 +465,93 @@ describe('executeCommand', () => {
     })
   }
 
+  describe('process completion', () => {
+    beforeEach(() => vi.useFakeTimers())
+    afterEach(() => vi.useRealTimers())
+
+    function run(signal?: AbortSignal) {
+      return executeCommand({
+        project: { folders: [] },
+        conversationId: 'process-completion',
+        config: config({ enabled: true, interpreter: 'bash', environment: 'bare' }),
+        command: 'echo ready',
+        requestedTimeoutSeconds: 1,
+        workspaceFolderId: 'f',
+        workspacePath: process.cwd(),
+        runtime: runtime({ signal, ruleLayers: [{ level: 'global', rules: [rule()] }] }),
+      })
+    }
+
+    async function start() {
+      shellDetectTestHooks.setBashOverride('test-bash')
+      const controller = new AbortController()
+      const child = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+        kill: vi.fn(() => true), unref: vi.fn(),
+      })
+      vi.mocked(spawn).mockReturnValueOnce(child as unknown as ChildProcess)
+      const result = run(controller.signal)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(spawn).toHaveBeenCalledOnce()
+      child.stdout.write('ready')
+      return { child, controller, result }
+    }
+
+    it('preserves trailing output and exit status on normal close', async () => {
+      const { child, result } = await start()
+      child.emit('exit', 7)
+      await vi.advanceTimersByTimeAsync(20)
+      child.stderr.write('last line')
+      child.emit('close', 7)
+      const outcome = await result
+      expect(outcome.ok).toBe(false)
+      expect(outcome.output).toContain('last line')
+      expect(outcome.output).not.toContain('incomplete')
+      expect(vi.getTimerCount()).toBe(0)
+    })
+
+    it('releases the queue when a descendant keeps pipes open past the deadline', async () => {
+      const { child, result } = await start()
+      await vi.advanceTimersByTimeAsync(950)
+      child.emit('exit', 0)
+      mockBashExecution('next command')
+      const next = run()
+      await vi.advanceTimersByTimeAsync(500)
+      const outcome = await result
+      expect(outcome.ok).toBe(true)
+      expect(outcome.output).toContain('ready')
+      expect(outcome.output).toContain('incomplete')
+      expect(child.kill).not.toHaveBeenCalled()
+      expect(child.stdout.destroyed && child.stderr.destroyed).toBe(true)
+      expect((await next).output).toContain('next command')
+    })
+
+    it.each(['accepted', 'failed', 'threw'])('bounds timeout cleanup when kill %s without close', async (mode) => {
+      const { child, result } = await start()
+      if (mode === 'failed') child.kill.mockReturnValue(false)
+      if (mode === 'threw') child.kill.mockImplementation(() => { throw new Error('kill failed') })
+      await vi.advanceTimersByTimeAsync(1500)
+      expect(child.kill).toHaveBeenCalledOnce()
+      expect(child.unref).toHaveBeenCalledOnce()
+      expect(await result).toMatchObject({ ok: false, output: expect.stringContaining('EXECUTION TIMEOUT') })
+      child.emit('exit', 0)
+      child.emit('close', 0)
+      expect(vi.getTimerCount()).toBe(0)
+    })
+
+    it.each([true, false])('honors cancellation when already exited is %s', async (exited) => {
+      const { child, controller, result } = await start()
+      if (exited) child.emit('exit', 0)
+      controller.abort()
+      await vi.advanceTimersByTimeAsync(500)
+      const outcome = await result
+      expect(child.kill).toHaveBeenCalledTimes(exited ? 0 : 1)
+      expect(outcome.ok).toBe(false)
+      expect(outcome.output).toContain('EXECUTION CANCELLED')
+      expect(outcome.output).not.toContain('TIMEOUT')
+    })
+  })
+
   it('refuses sandboxed execution when the workspace is not a project folder', async () => {
     const outcome = await executeCommand({
       project: { folders: [{ id: 'f', path: 'D:/registered-folder' }] },
