@@ -56,6 +56,7 @@ contextBridge.exposeInMainWorld(
     checkForUpdates: (): Promise<UpdateCheckResult> => ipcRenderer.invoke('updates:check'),
     openLatestReleasePage: (): Promise<void> => ipcRenderer.invoke('updates:open-latest-release-page'),
     getPerformanceTraceStatus: (): Promise<PerformanceTraceStatus> => ipcRenderer.invoke('performance:get-status'),
+    getTurnDiagnostics: (projectId: string, conversationId: string, runId: string) => ipcRenderer.invoke('analytics:turn', projectId, conversationId, runId),
     getUsageAnalytics: (query?: UsageAnalyticsQuery): Promise<UsageAnalytics> => ipcRenderer.invoke('analytics:usage', query),
     getPerformanceAnalytics: (query?: PerformanceAnalyticsQuery): Promise<PerformanceAnalytics> => ipcRenderer.invoke('analytics:performance', query),
     listPerformanceTraceFiles: (): Promise<PerformanceTraceFile[]> => ipcRenderer.invoke('performance:list-files'),

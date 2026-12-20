@@ -11,6 +11,42 @@ const registered = new Set(['read', 'write', 'private', 'other'])
 afterEach(() => vi.useRealTimers())
 
 describe('Agent Runtime Kernel (plain Node, no Electron)', () => {
+  it('reserves in-flight costs atomically, keeps parent headroom and never refunds twice', () => {
+    const kernel = createAgentRuntime({ ...options, tokenLimit: 30_000 })
+    const { root } = kernel
+    const initial = root.reserveTokens(3000, 2000)!
+    initial.settle(4000)
+    initial.settle(0)
+    expect(kernel.tokensRemaining()).toBe(26_000)
+    const a = kernel.spawn(root.agentId, { tools: [] })
+    const b = kernel.spawn(root.agentId, { tools: [] })
+    const first = a.reserveTokens(5000, 6000)!
+    const second = b.reserveTokens(1000, 4000)!
+    expect(second.maxOutput).toBe(808)
+    expect(() => a.reserveTokens(1, 500)).toThrow('token budget')
+    expect(a.snapshot().state).toBe('budget_exhausted')
+    expect(() => root.reserveTokens(10, 800, true)).toThrow('token budget')
+    expect(root.signal.aborted).toBe(false)
+    second.settle()
+    second.settle(0)
+    first.settle(10_500)
+    expect(kernel.tokensRemaining()).toBe(13_692)
+    expect(root.reserveTokens(10_000, 8000)?.maxOutput).toBe(3692)
+    expect(kernel.tokensRemaining()).toBe(0)
+    kernel.finish(root.agentId, 'completed')
+  })
+
+  it('retains provider overages against outstanding reservations and rejects unsafe limits', () => {
+    for (const tokenLimit of [-1, 1.5, NaN, Infinity]) expect(() => createAgentRuntime({ ...options, tokenLimit })).toThrow()
+    const kernel = createAgentRuntime({ ...options, tokenLimit: 2000 })
+    const a = kernel.root.reserveTokens(500, 500)!
+    const b = kernel.root.reserveTokens(500, 500)!
+    a.settle(1700)
+    b.settle(400)
+    expect(kernel.tokensRemaining()).toBe(0)
+    expect(() => kernel.root.reserveTokens(1, 1)).toThrow('token budget')
+  })
+
   it('intersects parent, host and requested permissions, even across two delegations', () => {
     const kernel = createAgentRuntime(options)
     const { root } = kernel

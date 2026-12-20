@@ -1,6 +1,7 @@
 import { Button } from '@fluentui/react-components'
 import { Component, memo, useCallback, useEffect, useMemo, useState, useSyncExternalStore, type ErrorInfo, type ReactNode, type RefObject } from 'react'
 import { useTranslation } from 'react-i18next'
+import type { TurnDiagnostics } from '../../../shared/turn-diagnostics'
 import type { TranslationResult } from '../../../shared/translation'
 import type {
   AssistantMessageBlock,
@@ -72,6 +73,7 @@ function formatTurnForCopy(
   turn: ConversationTurnRecord,
   messages: ChatMessage[],
   t: (key: string, options?: Record<string, unknown>) => string,
+  diagnostics?: TurnDiagnostics,
 ): string {
   const startedIndex = messages.findIndex((message) => message.id === userMessage.id)
   const turnMessages: ChatMessage[] = []
@@ -87,6 +89,7 @@ function formatTurnForCopy(
     `# turn.tokens: ${exactUsage}`,
     `# turn.duration: ${duration}`,
     `# turn.result: ${result}`,
+    ...(diagnostics?.header ?? []),
     ...(errorDetails ? [`# turn.error: ${errorDetails}`] : []),
     '',
     `# ${formatMessageTime(userMessage.createdAt)} [user]`,
@@ -104,6 +107,8 @@ function formatTurnForCopy(
       lines.push(`[${attachment.name} (${attachment.mediaType})]`)
     }
   }
+  // Providers may reuse a tool ID across requests. Match in journal order.
+  const rootTools = diagnostics?.rootTools.slice() ?? []
   for (const message of turnMessages) {
     if (message.compression) continue
     if (message.modelRequest) {
@@ -121,13 +126,17 @@ function formatTurnForCopy(
       if (block.type === 'function_call') {
         toolIndex += 1
         const toolLabel = toolCalls.length > 1 ? ` #${toolIndex}` : ''
-        lines.push('', `# ${formatMessageTime(message.createdAt)} [tool] ${block.name}${toolLabel}`, t('copyTurnToolParameters'), block.parameters)
+        const index = rootTools.findIndex(tool => tool.id === block.id)
+        const at = index >= 0 ? rootTools.splice(index, 1)[0].at : undefined
+        lines.push('', `# ${at ?? (diagnostics ? 'unknown' : formatMessageTime(message.createdAt))} [tool] ${block.name}${toolLabel}`, t('copyTurnToolParameters'), block.parameters)
         if (block.result !== undefined) {
           lines.push(block.resultError ? t('copyTurnToolError') : t('copyTurnToolResultLabel'), block.result)
         }
       }
     }
   }
+  if (diagnostics?.timeline.length) lines.push('', '# turn.timeline', ...diagnostics.timeline)
+  if (diagnostics?.reports.length) lines.push('', ...diagnostics.reports)
   return lines.join('\n')
 }
 
@@ -494,8 +503,14 @@ const ConversationMessage = memo(function ConversationMessage({
                   appearance="subtle"
                   size="small"
                   aria-label={t('copyTurn')}
-                  title={t('copyTurn')}
-                  onClick={() => copyText(formatTurnForCopy(message, messageTurn, messages, t))}
+                  title={t('copyTurnHint')}
+                  onClick={async () => {
+                    const diagnostics = messageTurn.runId
+                      ? await window.codey.getTurnDiagnostics(projectId, conversationId, messageTurn.runId)
+                        .catch(error => { console.warn('Turn diagnostics unavailable', error); return undefined })
+                      : undefined
+                    copyText(formatTurnForCopy(message, messageTurn, messages, t, diagnostics))
+                  }}
                 >
                   {t('copyTurn')}
                 </Button>

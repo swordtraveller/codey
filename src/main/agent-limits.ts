@@ -10,6 +10,7 @@ export function normalizeAgentLimitsConfig(
   value?: Partial<AgentLimitsConfig>,
 ): AgentLimitsConfig {
   return {
+    ...(value?.tokensPerRound !== undefined ? { tokensPerRound: value.tokensPerRound } : {}),
     modelRequestsPerRound: Math.floor(
       value?.modelRequestsPerRound ?? defaultAgentLimitsConfig.modelRequestsPerRound,
     ),
@@ -20,7 +21,8 @@ export function normalizeAgentLimitsConfig(
 }
 
 export function isValidAgentLimitsConfig(value: AgentLimitsConfig): boolean {
-  return Number.isInteger(value.modelRequestsPerRound) &&
+  return (value.tokensPerRound === undefined || (Number.isSafeInteger(value.tokensPerRound) && value.tokensPerRound >= 0)) &&
+    Number.isInteger(value.modelRequestsPerRound) &&
     value.modelRequestsPerRound >= 1 &&
     value.modelRequestsPerRound <= maximumAgentLimit &&
     Number.isInteger(value.toolCallsPerRequest) &&

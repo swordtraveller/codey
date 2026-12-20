@@ -1,5 +1,4 @@
-import { createAgentRuntime } from '../core/runtime/agent-runtime'
-import { runBudget } from './agent-limits'
+import { createProjectAgentRuntime, parallelAgentTools, reportReader } from './parallel-agents'
 import { RunCheckpoint, removeRunSnapshot, snapshotMessages } from './run-checkpoint'
 import { finishConversationRun, runCheckpointPath } from './workspace'
 import { abortable } from './abortable'
@@ -48,7 +47,7 @@ import type {
   Project,
   ResourceSelectionOverride,
 } from '../shared/types'
-import { defaultCommandExecutionConfig, defaultContextManagementConfig, defaultStrategyPrompt, deriveContextBudgets, layeredStrategyPrompt } from '../shared/types'
+import { defaultAgentLimitsConfig, defaultCommandExecutionConfig, defaultContextManagementConfig, defaultStrategyPrompt, deriveContextBudgets, layeredStrategyPrompt } from '../shared/types'
 import { validateImageAttachments } from '../shared/image-attachments'
 import { validateMediaAttachments } from '../shared/media-attachments'
 import {
@@ -57,6 +56,7 @@ import {
   createDevelopmentProgressState,
 } from '../shared/development-progress'
 import { buildAgentContext, develop, createAgentSystemMessage } from './agent'
+import { turnDiagnostics } from '../shared/turn-diagnostics'
 import { turnOutcome, turnTokenUsage } from '../shared/conversation-turn'
 import { TaskRunJournal } from './task-run-journal'
 import { createDagToolProvider } from './dag-tool'
@@ -361,6 +361,8 @@ async function fileExists(path: string): Promise<boolean> {
 /** Returns-tool descriptions for the help viewer; tools not in this map get a
  *  generic note. Keys are tool function names. */
 const toolReturnsNotes: Record<string, string> = {
+  read_agent_report: 'Original text from this run, with a next_offset cursor or null at the end.',
+  parallel_agents: 'Ordered read-only reports: each result includes index, agentId, state and a report preview or error. Follow next_offset on truncated previews with read_agent_report. Successful reports are retained on partial failure.',
   file_read: 'The UTF-8 text content of the file.',
   file_write: 'Confirmation that the file was written.',
   file_patch: 'Confirmation that the snippet was replaced.',
@@ -435,7 +437,7 @@ async function buildToolHelpSnapshot(projectRoot?: string): Promise<ToolHelpSnap
     pythonEnvironmentFolderId: 'folder-id',
     conversations: [],
   }
-  const tools = [...createHotLongTermTools({ ...defaultContextManagementConfig, layeredEnabled: true }), ...createAgentTools(
+  const tools = [...parallelAgentTools(defaultAgentLimitsConfig.modelRequestsPerRound - 1), reportReader, ...createHotLongTermTools({ ...defaultContextManagementConfig, layeredEnabled: true }), ...createAgentTools(
     sampleProject,
     true,
     // Show run_command in the help viewer: an enabled sample config with no
@@ -851,11 +853,10 @@ async function developProject(
   const reviewers = commandExecution.review?.reviewers
   const auditModel = reviewers?.auditModel && reviewers.auditModelConfigId
     ? resolveAuditModelTarget(appConfig, reviewers.auditModelConfigId) : undefined
-  // Phase A: no delegation entry point. One root per explicit user run (including continuations).
-  const kernel = createAgentRuntime({
-    taskId, runId, signal, tools: 'registered', maxDepth: 0,
-    timeoutMs: 24 * 60 * 60 * 1000,
-    budget: runBudget(agentLimits, modelConfig, auditModel),
+  const { kernel, parallelAgents } = createProjectAgentRuntime({
+    taskId, runId, signal, project, conversationId, model: modelConfig, auditModel,
+    limits: agentLimits, contextConfig,
+    onEvent: async payload => { await journal.append(runId, payload) },
   })
   const agent = kernel.root
   const { agentId } = agent
@@ -864,6 +865,7 @@ async function developProject(
         conversationId,
         signal: agent.signal,
         chargeAuditAttempt: agent.chargeAttempt,
+        reserveAuditTokens: agent.reserveTokens,
         sessionModelName: modelConfig.modelName,
         ruleLayers,
         resolveAuditModel: async (configId) => configId === reviewers?.auditModelConfigId ? auditModel : undefined,
@@ -874,7 +876,7 @@ async function developProject(
   let runStarted = false
   let runFinished = false
   try {
-    await journal.append(runId, { type: 'run-started', agentId, userMessageId, taskId, continuedFromRunId })
+    await journal.append(runId, { type: 'run-started', agentId, userMessageId, taskId, continuedFromRunId, tokenLimit: agentLimits.tokensPerRound })
     runStarted = true
     const roundId = runId
     const roundCount = conversation.agentMessages.filter((message) => message.role === 'user').length + 1
@@ -935,7 +937,7 @@ async function developProject(
           conversationId,
           projectId,
           traceId,
-          agent,
+          agent, parallelAgents,
           latestUserMessageId: userMessageId,
           lastUsedModelId: conversation.lastUsedModelId,
           allowCustomStrategy,
@@ -1265,11 +1267,12 @@ async function initializeContextDebugContext(
     project.knowledgeBaseSelection,
     conversation.knowledgeBaseSelection,
   ))
+  const limits = conversation.agentLimits ?? project.agentLimitsDefault ?? appConfig.agentLimitsGlobal
   const { managed, snapshot } = await buildAgentContext(project, modelConfig, contextConfig, history, appConfig.networkAccessEnabled, {
     allow: appConfig.developerMode && conversation.contextConfigOverride !== null,
     roundId: initializationRoundId,
     roundCount: initializationRoundCount,
-  }, enabledSkills, enabledKnowledgeBases, conversation.hotLongTermContent ?? '')
+  }, enabledSkills, enabledKnowledgeBases, conversation.hotLongTermContent ?? '', parallelAgentTools(limits.modelRequestsPerRound - 1))
   if (!snapshot) throw new Error('Context worker did not return a snapshot')
   rememberInitializedSnapshot(
     projectId,
@@ -1363,6 +1366,13 @@ app.whenReady().then(async () => {
   ipcMain.handle('updates:check', () => checkForUpdates(app.getVersion()))
   ipcMain.handle('updates:open-latest-release-page', () => shell.openExternal(latestReleasePageUrl))
   ipcMain.handle('performance:get-status', () => getPerformanceTraceStatus())
+  ipcMain.handle('analytics:turn', async (_event, projectId: string, conversationId: string, runId: string) => {
+    const project = await getProject(projectId, conversationId)
+    const conversation = project.conversations.find(item => item.id === conversationId)
+    if (!runId || !conversation?.messages.some(message => message.role === 'user' && message.turn?.runId === runId)) return undefined
+    const journal = await TaskRunJournal.open(taskRunJournalPath(project.id, conversation.id))
+    return turnDiagnostics(journal.all(), runId)
+  })
   ipcMain.handle('analytics:usage', (_event, query?: UsageAnalyticsQuery) => getUsageAnalytics(query))
   ipcMain.handle('analytics:performance', (_event, query?: PerformanceAnalyticsQuery) => getPerformanceAnalytics(query))
   ipcMain.handle('performance:list-files', () => listPerformanceTraceFiles())

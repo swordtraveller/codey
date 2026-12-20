@@ -1,3 +1,4 @@
+import { agentStates, type AgentState } from './agent-state'
 import { isModelUsage, type ModelUsage } from './model-usage'
 import { isDagSnapshot, type DagSnapshot } from './dag'
 import { isTodoSnapshot, type TodoSnapshot } from './todo'
@@ -5,7 +6,8 @@ import { isTodoSnapshot, type TodoSnapshot } from './todo'
 /** Run is an execution attempt; a normal end does not assert that the user's goal was verified. */
 export type TaskRunStatus = 'running' | 'normal' | 'failed' | 'stopped'
 export type RunEventPayload = { agentId?: string } & (
-  | { type: 'run-started'; userMessageId: string; taskId: string; continuedFromRunId?: string }
+  | { type: 'subagent'; agentId: string; parentAgentId: string; toolCallId: string; index: number; state: AgentState; report?: string; previewTruncated?: boolean; error?: string }
+  | { type: 'run-started'; userMessageId: string; taskId: string; continuedFromRunId?: string; tokenLimit?: number }
   | { type: 'run-finished'; status: Exclude<TaskRunStatus, 'running'>; error?: string }
   | {
     type: 'model-call'
@@ -27,8 +29,10 @@ export type RunEventPayload = { agentId?: string } & (
     durationMs?: number
     firstTokenMs?: number
     usage?: ModelUsage
+    purpose?: 'audit'
+    reservedTokens?: number
   }
-  | { type: 'tool-call'; toolCallId: string; name: string; phase: 'started' | 'finished'; failed?: boolean; cancelled?: boolean }
+  | { type: 'tool-call'; toolCallId: string; name: string; path?: string; phase: 'started' | 'finished'; failed?: boolean; cancelled?: boolean }
   | { type: 'approval'; toolCallId: string; stage: string; outcome: string; detail?: string }
   | { type: 'validation'; toolCallId: string; status: string }
   | { type: 'dag-snapshot'; toolCallId: string; taskId: string; snapshot: DagSnapshot }
@@ -49,20 +53,26 @@ export function isTaskRunEvent(value: unknown): value is TaskRunEvent {
   const event = value as Record<string, unknown>
   const text = (key: string): boolean => typeof event[key] === 'string' && (event[key] as string).length > 0
   const optionalText = (key: string): boolean => event[key] === undefined || typeof event[key] === 'string'
+  const optionalCount = (key: string): boolean => event[key] === undefined || (Number.isSafeInteger(event[key]) && Number(event[key]) >= 0)
   if (event.version !== 1 || !Number.isInteger(event.sequence) || Number(event.sequence) < 1
     || !text('id') || !text('runId') || !text('at') || !Number.isFinite(Date.parse(String(event.at)))) return false
   if (event.agentId !== undefined && !text('agentId')) return false
   switch (event.type) {
-    case 'run-started': return text('userMessageId') && text('taskId') && optionalText('continuedFromRunId')
+    case 'subagent': return text('agentId') && text('parentAgentId') && text('toolCallId')
+      && Number.isInteger(event.index) && Number(event.index) >= 0 && agentStates.includes(event.state as AgentState)
+      && optionalText('report') && optionalText('error')
+      && (event.previewTruncated === undefined || typeof event.previewTruncated === 'boolean')
+    case 'run-started': return text('userMessageId') && text('taskId') && optionalText('continuedFromRunId') && optionalCount('tokenLimit')
     case 'run-finished': return ['normal', 'failed', 'stopped'].includes(String(event.status)) && optionalText('error')
     case 'model-call': return text('callId') && text('model') && Number.isInteger(event.requestIndex)
       && ['started', 'finished', 'failed'].includes(String(event.phase)) && optionalText('reason') && optionalText('provider')
       && optionalText('modelName') && optionalText('modelLabel') && optionalText('modelId') && optionalText('providerId')
+      && optionalCount('reservedTokens') && (event.purpose === undefined || event.purpose === 'audit')
       && (event.usage === undefined || isModelUsage(event.usage))
       && (event.attempt === undefined || (Number.isInteger(event.attempt) && Number(event.attempt) > 0))
       && (event.durationMs === undefined || (typeof event.durationMs === 'number' && Number.isFinite(event.durationMs) && event.durationMs >= 0))
       && (event.firstTokenMs === undefined || (typeof event.firstTokenMs === 'number' && Number.isFinite(event.firstTokenMs) && event.firstTokenMs >= 0))
-    case 'tool-call': return text('toolCallId') && text('name') && ['started', 'finished'].includes(String(event.phase))
+    case 'tool-call': return text('toolCallId') && text('name') && optionalText('path') && ['started', 'finished'].includes(String(event.phase))
       && (event.failed === undefined || typeof event.failed === 'boolean')
       && (event.cancelled === undefined || typeof event.cancelled === 'boolean')
     case 'approval': return text('toolCallId') && text('stage') && text('outcome') && optionalText('detail')

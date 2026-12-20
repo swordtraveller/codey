@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import { performance } from 'node:perf_hooks'
+import type { AgentState } from '../../shared/agent-state'
 
-export type AgentState = 'running' | 'completed' | 'failed' | 'cancelled' | 'timeout' | 'parent_terminated' | 'budget_exhausted'
+export type { AgentState } from '../../shared/agent-state'
 
 /** Non-refundable admission counters. The entire tree shares one ledger. */
 export type AgentBudget = Readonly<{
@@ -20,6 +21,14 @@ export type AgentSnapshot = Readonly<{
   state: AgentState
 }>
 
+/** Reservations are synchronous and shared across siblings. Missing usage keeps
+ * the full debit, including on abort or retry; reported usage settles once. */
+export type TokenReservation = Readonly<{
+  reserved: number
+  maxOutput: number
+  settle(actual?: number): void
+}>
+
 /** The execution loop gets only this capability, not registry or sibling access. */
 export type AgentScope = Readonly<{
   agentId: string
@@ -29,6 +38,7 @@ export type AgentScope = Readonly<{
   /** Admit a logical turn step and return its pre-charge balance (1 means text-only wrap-up). */
   beginRequest(): number
   chargeAttempt(): void
+  reserveTokens(input: number, output: number, audit?: boolean): TokenReservation | undefined
   chargeTool(name: string, registered: ReadonlySet<string>): void
 }>
 
@@ -36,6 +46,7 @@ export type AgentRuntimeOptions = {
   taskId: string
   runId: string
   budget: AgentBudget
+  tokenLimit?: number
   maxDepth: number
   timeoutMs: number
   signal?: AbortSignal
@@ -74,6 +85,9 @@ export function createAgentRuntime(options: AgentRuntimeOptions) {
     toolCalls: count('toolCalls', budget.toolCalls),
     children: count('children', budget.children),
   }
+  const tokenLimit = count('tokenLimit', options.tokenLimit ?? 0)
+  let balance = tokenLimit
+  let rootReserve = 0
   const delegable = new Set(options.delegableTools)
   const registry = new Map<string, Entry>()
 
@@ -123,6 +137,36 @@ export function createAgentRuntime(options: AgentRuntimeOptions) {
     return remaining[resource]--
   }
 
+  function reserveTokens(entry: Entry, input: number, output: number, audit = false): TokenReservation | undefined {
+    check(entry)
+    if (!tokenLimit) return undefined
+    count('input', input)
+    if (!count('output', output)) throw new RangeError('Invalid output')
+    // Protect the latest parent prompt, space for reports and a wrap-up.
+    const forRoot = !entry.parent && !audit
+    const available = balance - (forRoot ? 0 : rootReserve) - input
+    if (available < Math.min(256, output)) {
+      const error = new Error(`Agent token budget exhausted: ${tokenLimit} tokens per round`)
+      if (!audit) terminate(entry, 'budget_exhausted', error)
+      throw error
+    }
+    const maxOutput = Math.min(output, available)
+    const reserved = input + maxOutput
+    balance -= reserved
+    if (forRoot) rootReserve = input + Math.min(output, 2048) + 8192
+    let settled = false
+    return {
+      reserved, maxOutput,
+      settle(actual) {
+        if (settled) return
+        settled = true
+        // Keep a negative balance if a provider exceeds our local estimate:
+        // later siblings refund only their own unused reservations.
+        if (actual !== undefined && Number.isSafeInteger(actual) && actual >= 0) balance += reserved - actual
+      },
+    }
+  }
+
   function register(parent: Entry | undefined, depthRemaining: number, deadline: number, tools: Set<string> | 'registered'): Entry {
     const agentId = randomUUID()
     const controller = new AbortController()
@@ -131,6 +175,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions) {
       agentId, signal: controller.signal, allowsTool,
       snapshot: () => ({ taskId, runId, agentId, parentAgentId: parent?.scope.agentId, depthRemaining, state: entry.state }),
       beginRequest: () => charge(entry, 'requests'),
+      reserveTokens: (input: number, output: number, audit?: boolean) => reserveTokens(entry, input, output, audit),
       chargeAttempt: () => { charge(entry, 'attempts') },
       chargeTool: (name: string, registered: ReadonlySet<string>) => {
         charge(entry, 'toolCalls')
@@ -152,6 +197,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions) {
 
   return {
     root: root.scope,
+    tokensRemaining: () => tokenLimit ? Math.max(0, balance) : undefined,
     remaining: (): AgentBudget => ({ ...remaining }),
     snapshots: (): AgentSnapshot[] => Array.from(registry.values(), entry => entry.scope.snapshot()),
     spawn(parentId: string, request: { tools: readonly string[]; timeoutMs?: number }): AgentScope {

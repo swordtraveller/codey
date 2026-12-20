@@ -1,0 +1,312 @@
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { turnDiagnostics } from '../src/shared/turn-diagnostics'
+import { runAgentTool } from '../src/main/tools'
+import { develop } from '../src/main/agent'
+import { createProjectAgentRuntime, parallelAgentTools } from '../src/main/parallel-agents'
+import { TaskRunJournal } from '../src/main/task-run-journal'
+import { turnTokenUsage } from '../src/shared/conversation-turn'
+import { defaultContextManagementConfig, defaultModelConfig, type Project } from '../src/shared/types'
+
+vi.setConfig({ testTimeout: 30_000 })
+vi.mock('electron', () => ({ app: { isPackaged: true, getPath: () => '.agent_tmp/test-logs/parallel' } }))
+vi.mock('../src/main/context-worker-client', async (importOriginal) => {
+  const { ContextWorkerClient } = await importOriginal<typeof import('../src/main/context-worker-client')>()
+  const { createSourceContextWorker } = await import('./helpers/context-worker')
+  return { ContextWorkerClient: class extends ContextWorkerClient {
+    constructor() { super(createSourceContextWorker) }
+  } }
+})
+
+const model = {
+  ...defaultModelConfig, id: 'm', modelName: 'model', retriesPerModel: 0,
+  chain: [{ modelId: 'm', modelName: 'model', label: 'Model', baseUrl: 'https://model.example/v1', apiKey: 'key' }],
+}
+const contextConfig = { ...defaultContextManagementConfig, layeredEnabled: true, hotTokenBudget: 64_000 }
+const call = (name: string, args: unknown, index = 0) => ({
+  index, id: `call-${index}`, type: 'function' as const, function: { name, arguments: JSON.stringify(args) },
+})
+const batch = (...tasks: string[]) => call('parallel_agents', { tasks })
+function reply(delta: object): Response {
+  const body = { choices: [{ delta }], usage: { prompt_tokens: 8, completion_tokens: 2, total_tokens: 10 } }
+  return new Response(`data: ${JSON.stringify(body)}\n\ndata: [DONE]\n\n`, { headers: { 'content-type': 'text/event-stream' } })
+}
+
+type RequestBody = {
+  messages: { role: string; content: string }[]
+  tools: { function: { name: string } }[]
+}
+const toolNames = (body: RequestBody) => body.tools.map(tool => tool.function.name).sort()
+let path: string
+let journal: TaskRunJournal
+beforeEach(async () => {
+  path = await mkdtemp(join(tmpdir(), 'codey-parallel-'))
+  journal = await TaskRunJournal.open(join(path, 'events.jsonl'))
+  await writeFile(join(path, 'example.ts'), 'const example = 42')
+})
+afterEach(async () => {
+  vi.unstubAllGlobals()
+  await rm(path, { recursive: true, force: true })
+})
+
+function setup(modelRequestsPerRound = 12, tokensPerRound?: number) {
+  const project: Project = {
+    id: 'project', name: 'Project', archived: false, defaultModelConfigId: null,
+    contextConfigOverride: null, commandExecutionDefault: null, agentLimitsDefault: null,
+    skillSelection: { enabledIds: [], disabledIds: [] }, knowledgeBaseSelection: { enabledIds: [], disabledIds: [] },
+    folders: [{ id: 'folder', path }], pythonEnvironmentFolderId: null, conversations: [],
+  }
+  const limits = { modelRequestsPerRound, toolCallsPerRequest: 8, tokensPerRound }
+  const controller = new AbortController()
+  const { kernel, parallelAgents } = createProjectAgentRuntime({
+    project, conversationId: 'conversation', taskId: 'task', runId: 'run', model, limits, contextConfig,
+    signal: controller.signal, onEvent: async payload => { await journal.append('run', payload) },
+  })
+  const execute = vi.fn(async () => undefined)
+  const run = () => develop(project, model, contextConfig, limits,
+    [{ id: 'user', role: 'user', content: 'parent-only' }], undefined, undefined, {
+      agent: kernel.root, parallelAgents, conversationId: 'conversation', hotLongTermContent: 'private-memory',
+      mcpProvider: { tools: [], instructions: 'private-instructions', execute },
+      onRunEvent: async payload => { await journal.append('run', { ...payload, agentId: kernel.root.agentId }) },
+    })
+  return { kernel, parallelAgents, controller, run, execute, project }
+}
+
+describe('Parallel read-only agents', () => {
+  it('persists complete reports, follows Unicode-safe cursors and exports a run-scoped timeline', async () => {
+    const { kernel, run, parallelAgents } = setup(10, 150_000)
+    const report = 'a'.repeat(2399) + '🧪' + 'b'.repeat(5500) + 'final evidence'
+    const agentId = kernel.root.agentId
+    await journal.append('run', { type: 'run-started', agentId, taskId: 'task', userMessageId: 'user', tokenLimit: 150_000 })
+    const bodies: RequestBody[] = []
+    vi.stubGlobal('fetch', vi.fn(async (_url, init) => {
+      const body: RequestBody = JSON.parse(init.body)
+      bodies.push(body)
+      const tools = body.messages.filter(m => m.role === 'tool')
+      if (body.messages.some(m => m.content === 'review')) return reply({ content: report })
+      if (!tools.length) return reply({ tool_calls: [batch('review')] })
+      const item = tools.length === 1 ? JSON.parse(tools[0].content).results[0] : JSON.parse(tools.at(-1)!.content)
+      if (!item.truncated) return reply({ content: 'combined' })
+      return reply({ tool_calls: [{ ...call('read_agent_report', { agent_id: item.agentId, offset: item.next_offset }), id: `call-${tools.length}` }] })
+    }))
+    const result = await run()
+    expect(result.error).toBeUndefined()
+    expect(toolNames(bodies[1])).not.toContain('read_agent_report')
+    expect(toolNames(bodies[2])).toContain('read_agent_report')
+    const tools = result.agentMessages.filter(m => m.role === 'tool').map(m => JSON.parse(m.content!))
+    expect(tools).toHaveLength(3)
+    const preview = tools[0].results[0]
+    expect(preview).toMatchObject({ state: 'completed', truncated: true, next_offset: 2399 })
+    expect(preview.report + tools[1].report + tools[2].report).toBe(report)
+    expect(tools[2].next_offset).toBeNull()
+    for (const offset of [2400, -1, 1.5, report.length]) {
+      await expect(parallelAgents.execute(call('read_agent_report', { agent_id: preview.agentId, offset }))).rejects.toThrow('Invalid')
+    }
+    const other = setup()
+    await expect(other.parallelAgents.execute(call('read_agent_report', { agent_id: preview.agentId, offset: 0 }))).rejects.toThrow('Invalid')
+    other.kernel.cancel(other.kernel.root.agentId)
+    await journal.append('run', { type: 'run-finished', status: 'normal', agentId })
+    const saved = (await TaskRunJournal.open(join(path, 'events.jsonl'))).all()
+    const info = turnDiagnostics(saved, 'run')!
+    expect(info.reports).toContain(report)
+    expect(info.header).toContain('# turn.max_concurrent_children: 1')
+    expect(info.rootTools.map(t => t.id)).toEqual(['call-0', 'call-1', 'call-2'])
+    expect(info.rootTools[0].at).toBe(saved.find(e => e.type === 'tool-call')!.at)
+    expect(info.header.join(' ')).toContain('"remaining":149950')
+    expect(kernel.tokensRemaining()).toBe(149950)
+    kernel.finish(agentId, 'completed')
+  })
+
+  it('does not label provider-limited text as a completed report or lose the partial text', async () => {
+    const { kernel, parallelAgents } = setup()
+    const chunk = { choices: [{ delta: { content: 'unfinished' }, finish_reason: 'length' }] }
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`,
+      { headers: { 'content-type': 'text/event-stream' } })))
+    const output = JSON.parse(await parallelAgents.execute(batch('review')))
+    expect(output.success).toBe(false)
+    expect(output.results[0]).toMatchObject({ state: 'failed', report: 'unfinished', error: expect.stringContaining('incomplete') })
+    expect(journal.all().at(-1)).toMatchObject({ state: 'failed', report: 'unfinished' })
+    kernel.finish(kernel.root.agentId, 'completed')
+  })
+
+  it('does not spend an unknown reservation twice on compatibility retries', async () => {
+    const { kernel, run } = setup(6, 10_000)
+    const fetchMock = vi.fn().mockResolvedValueOnce(Response.json(
+      { error: { message: 'stream_options not supported' } }, { status: 400 }))
+    vi.stubGlobal('fetch', fetchMock)
+    const result = await run()
+    expect(result.error).toContain('token budget exhausted')
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const body = JSON.parse(fetchMock.mock.calls[0][1].body)
+    expect(body.max_tokens).toBeGreaterThan(0)
+    expect(body.max_tokens).toBeLessThan(10_000)
+    const calls = journal.all().filter(event => event.type === 'model-call')
+    expect(calls.map(event => event.phase)).toEqual(['started', 'failed'])
+    expect(kernel.tokensRemaining()).toBe(10_000 - calls[0].reservedTokens!)
+    expect(kernel.root.snapshot().state).toBe('budget_exhausted')
+  })
+
+  it('keeps provider-limited text visible but never executes an incomplete tool batch', async () => {
+    const { kernel, run } = setup()
+    const message = { content: 'partial summary', tool_calls: [batch('unfinished task')] }
+    const fetchMock = vi.fn().mockResolvedValueOnce(Response.json({ choices: [{ message, finish_reason: 'length' }] }))
+    vi.stubGlobal('fetch', fetchMock)
+    const result = await run()
+    expect(result.incompleteOutput).toBe(true)
+    expect(result.timeline).toEqual([{ type: 'block', block: { type: 'content', content: 'partial summary' } }])
+    expect(result.agentMessages.at(-1)).toMatchObject({ role: 'assistant', content: 'partial summary' })
+    expect(result.agentMessages.at(-1)?.toolCalls).toBeUndefined()
+    expect(kernel.snapshots()).toHaveLength(1)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).not.toHaveProperty('max_tokens')
+    kernel.finish(kernel.root.agentId, 'failed')
+  })
+
+  it('rejects unaffordable requests before the provider is called', async () => {
+    const { kernel, run } = setup(5, 100)
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+    expect((await run()).error).toContain('token budget exhausted')
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(kernel.root.snapshot().state).toBe('budget_exhausted')
+  })
+
+  it('collapses generated trees without denying explicit access or hiding source files', async () => {
+    const { project, kernel } = setup()
+    await mkdir(join(path, 'build'))
+    await writeFile(join(path, 'build', 'output.txt'), 'generated')
+    const tree = async (dir: string) => runAgentTool(project, call('project_tree', { folder_id: 'folder', path: dir, max_depth: 3 }), [])
+    const root = await tree('.')
+    expect(root).toContain('example.ts')
+    expect(root).toContain('not expanded')
+    expect(root).not.toContain('output.txt')
+    expect(await tree('build')).toContain('output.txt')
+    kernel.finish(kernel.root.agentId, 'completed')
+  })
+
+  it('advertises only the concurrency supported by both remaining budgets', () => {
+    expect(parallelAgentTools(2)).toEqual([])
+    expect(parallelAgentTools(10, 0)).toEqual([])
+    for (const [requests, children, max] of [[3, 6, 1], [5, 6, 2], [7, 6, 3], [60, 1, 1]]) {
+      expect(parallelAgentTools(requests, children)[0].function.parameters.properties.tasks.maxItems).toBe(max)
+    }
+  })
+
+  it('overlaps real child loops, isolates histories and returns ordered reports with one parent request reserved', async () => {
+    const { kernel, run, execute } = setup(6)
+    const requests: RequestBody[] = []
+    const waiting = new Map<string, (response: Response) => void>()
+    vi.stubGlobal('fetch', vi.fn(async (_url, init) => {
+      const body: RequestBody = JSON.parse(init.body)
+      requests.push(body)
+      const task = body.messages.find(m => m.role === 'user')!.content
+      const tool = body.messages.find(m => m.role === 'tool')
+      if (task === 'parent-only') return tool ? reply({ content: 'combined' }) : reply({ tool_calls: [batch('first', 'second')] })
+      if (!tool) return new Promise<Response>(resolve => { waiting.set(task, resolve) })
+      return reply({ content: `report-${task}` })
+    }))
+    const pending = run()
+    // Neither child can finish until both are in flight. Complete them in reverse order.
+    await vi.waitFor(() => expect(waiting.size).toBe(2), { timeout: 15_000 })
+    const read = () => reply({ tool_calls: [call('file_read', { folder_id: 'folder', path: 'example.ts' })] })
+    waiting.get('second')!(read())
+    await vi.waitFor(() => expect(kernel.snapshots()[2].state).toBe('completed'), { timeout: 5_000 })
+    waiting.get('first')!(read())
+    const result = await pending
+    expect(result.error).toBeUndefined()
+    expect(result.agentMessages.map(m => m.role)).toEqual(['user', 'assistant', 'tool', 'assistant'])
+    const output = JSON.parse(result.agentMessages[2].content!)
+    expect(output.success).toBe(true)
+    expect(output.results.map((r: { report: string }) => r.report)).toEqual(['report-first', 'report-second'])
+    expect(result.agentMessages.at(-1)?.content).toBe('combined')
+    expect(JSON.stringify(result.agentMessages)).not.toContain('const example')
+    expect(execute).not.toHaveBeenCalled()
+    expect(toolNames(requests[0])).toContain('parallel_agents')
+    expect(toolNames(requests.at(-1)!)).not.toContain('parallel_agents')
+    expect(requests.at(-1)!.messages.at(-1)?.content).toContain('LAST MODEL REQUEST')
+    for (const request of requests.slice(1, -1)) {
+      expect(toolNames(request)).toEqual(['directory_list', 'file_read', 'project_search_text', 'project_tree'])
+      expect(JSON.stringify(request)).not.toMatch(/parent-only|private-memory|private-instructions/)
+      expect(request.messages.filter(m => m.role === 'user')).toHaveLength(1)
+    }
+    expect(requests.filter(r => r.messages.some(m => m.content === 'const example = 42'))).toHaveLength(2)
+    expect(kernel.remaining()).toMatchObject({ requests: 0, attempts: 6, toolCalls: 45, children: 4 })
+    const events = (await TaskRunJournal.open(join(path, 'events.jsonl'))).all()
+    const states = events.filter(event => event.type === 'subagent')
+    expect(states.map(e => [e.index, e.state])).toEqual([[0, 'running'], [1, 'running'], [1, 'completed'], [0, 'completed']])
+    expect(states.every(e => e.parentAgentId === kernel.root.agentId && e.toolCallId === 'call-0')).toBe(true)
+    expect(new Set(events.filter(e => e.type === 'model-call').map(e => e.agentId)).size).toBe(3)
+    expect(turnTokenUsage(events, 'run')).toEqual({ totalTokens: 60, partial: false })
+    kernel.finish(kernel.root.agentId, 'completed')
+  })
+
+  it('rejects fabricated mutation, command and nested delegation calls, preserving a successful sibling on failure', async () => {
+    const { kernel, parallelAgents } = setup()
+    const denials: string[] = []
+    const fetchMock = vi.fn(async (_url, init) => {
+      const body: RequestBody = JSON.parse(init.body)
+      if (body.messages.some(m => m.content === 'broken')) return new Response('offline', { status: 503 })
+      const tools = body.messages.filter(m => m.role === 'tool')
+      if (tools.length) {
+        denials.push(...tools.map(m => m.content))
+        return reply({ content: 'safe report' })
+      }
+      return reply({ tool_calls: [
+        call('file_write', { folder_id: 'folder', path: 'example.ts', content: 'changed' }),
+        call('command_run', {}, 1), call('parallel_agents', { tasks: ['nested'] }, 2), call('todo', {}, 3),
+      ] })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const result = JSON.parse(await parallelAgents.execute(batch('broken', 'review')))
+    expect(result.success).toBe(false)
+    expect(result.results[0]).toMatchObject({ index: 0, state: 'failed' })
+    expect(result.results[1]).toMatchObject({ index: 1, state: 'completed', report: 'safe report' })
+    expect(denials).toHaveLength(4)
+    expect(denials.every(text => text.includes('Tool not permitted'))).toBe(true)
+    expect(await readFile(join(path, 'example.ts'), 'utf8')).toBe('const example = 42')
+    expect(kernel.snapshots()).toHaveLength(3)
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+    kernel.finish(kernel.root.agentId, 'completed')
+  })
+
+  it('rejects malformed or over-budget batches atomically and never reuses a child slot', async () => {
+    const { kernel, parallelAgents } = setup(15)
+    const fetchMock = vi.fn(async () => reply({ content: 'done' }))
+    vi.stubGlobal('fetch', fetchMock)
+    for (const invalid of [batch(), batch('ok', ' '), batch('x'.repeat(2001)), batch('a', 'b', 'c', 'd'),
+      call('parallel_agents', { tasks: ['a'], tools: ['file_write'] })]) {
+      await expect(parallelAgents.execute(invalid)).rejects.toThrow('Expected only tasks')
+    }
+    expect(kernel.snapshots()).toHaveLength(1)
+    const first = parallelAgents.execute(batch('a', 'b', 'c'))
+    await expect(parallelAgents.execute(batch('extra'))).rejects.toThrow('Only 0')
+    await first
+    await parallelAgents.execute(batch('d', 'e', 'f'))
+    await expect(parallelAgents.execute(batch('extra'))).rejects.toThrow('Only 0')
+    expect(kernel.remaining().children).toBe(0)
+    expect(fetchMock).toHaveBeenCalledTimes(6)
+    kernel.finish(kernel.root.agentId, 'completed')
+    const small = setup(4)
+    await expect(small.parallelAgents.execute(batch('a', 'b'))).rejects.toThrow('Only 1')
+    expect(small.kernel.snapshots()).toHaveLength(1)
+    small.kernel.cancel(small.kernel.root.agentId)
+  })
+
+  it('drains child cancellations before recording the parent tool end even if fetch ignores cancellation', async () => {
+    const { kernel, controller, run } = setup()
+    const fetchMock = vi.fn().mockResolvedValueOnce(reply({ tool_calls: [batch('a', 'b')] }))
+      .mockImplementation(() => new Promise<Response>(() => {}))
+    vi.stubGlobal('fetch', fetchMock)
+    const pending = run()
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3), { timeout: 15_000 })
+    controller.abort()
+    const result = await pending
+    expect(result.stopped).toBe(true)
+    expect(kernel.snapshots().map(s => s.state)).toEqual(['cancelled', 'parent_terminated', 'parent_terminated'])
+    expect(journal.all().filter(e => e.type === 'subagent' && e.state === 'parent_terminated')).toHaveLength(2)
+    expect(journal.all().at(-1)).toMatchObject({ type: 'tool-call', phase: 'finished', cancelled: true, agentId: kernel.root.agentId })
+    expect(result.agentMessages.at(-1)?.content).toBe('Stopped by user before completion')
+  })
+})

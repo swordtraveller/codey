@@ -63,6 +63,7 @@ declare global {
       checkForUpdates(): Promise<UpdateCheckResult>
       openLatestReleasePage(): Promise<void>
       getPerformanceTraceStatus(): Promise<PerformanceTraceStatus>
+      getTurnDiagnostics(projectId: string, conversationId: string, runId: string): Promise<import('../../shared/turn-diagnostics').TurnDiagnostics | undefined>
       getUsageAnalytics(query?: UsageAnalyticsQuery): Promise<UsageAnalytics>
       getPerformanceAnalytics(query?: PerformanceAnalyticsQuery): Promise<PerformanceAnalytics>
       listPerformanceTraceFiles(): Promise<PerformanceTraceFile[]>

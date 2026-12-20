@@ -97,6 +97,9 @@ type SearchMatch = {
 
 const maxFileSize = 200_000
 const maxWriteSize = 1_000_000
+// Discovery only: never turn these names into a path ban. Keep the directory
+// visible and let callers explicitly request its contents when relevant.
+const generatedTrees = new Set(['.dart_tool', '.gradle', '.next', '.nuxt', '.idea', '.cache', 'build', 'dist', 'coverage', 'out', 'target'])
 const maxTreeNodes = 100
 const maxSearchMatches = 30
 const ignoredNames = new Set([
@@ -293,6 +296,10 @@ async function buildTree(
       type: info.isDirectory() ? 'directory' : 'file',
     }
     nodeCount += 1
+    if (depth > 0 && depth < maxDepth && info.isDirectory() && generatedTrees.has(name.toLowerCase())) {
+      warnings.push(`${relativePath}: not expanded; request path directly`)
+      return node
+    }
     if (!info.isDirectory() || depth >= maxDepth || nodeCount >= maxTreeNodes) {
       if (nodeCount >= maxTreeNodes && !warnings.includes('[output truncated]')) {
         warnings.push('[output truncated]')
@@ -750,10 +757,8 @@ export async function runAgentTool(
     }
     return stringifyResult(await stopFrontendServer(project.id, runtime.conversationId, args.server_id))
   }
-  const environmentFolder = getEnvironmentFolder(project)
-  const folderPaths = projectFolderPaths(project)
-
   if (toolCall.function.name === 'python_execute') {
+    const environmentFolder = getEnvironmentFolder(project)
     if (typeof args.code !== 'string' || typeof args.timeout !== 'number') {
       throw new Error('code and timeout are required')
     }
@@ -761,7 +766,7 @@ export async function runAgentTool(
     return stringifyResult(
       await executePythonCode(
         environmentFolder.path,
-        folderPaths,
+        projectFolderPaths(project),
         workingFolder.path,
         args.code,
         args.timeout,
@@ -771,10 +776,10 @@ export async function runAgentTool(
   }
   if (toolCall.function.name === 'python_install_package') {
     if (!Array.isArray(args.packages)) throw new Error('packages are required')
-    return stringifyResult(await installPythonPackages(environmentFolder.path, args.packages, runtime?.signal))
+    return stringifyResult(await installPythonPackages(getEnvironmentFolder(project).path, args.packages, runtime?.signal))
   }
   if (toolCall.function.name === 'python_env_info') {
-    return stringifyResult(await getPythonEnvironmentInfo(environmentFolder.path, runtime?.signal))
+    return stringifyResult(await getPythonEnvironmentInfo(getEnvironmentFolder(project).path, runtime?.signal))
   }
   if (toolCall.function.name === 'project_search_text') {
     if (typeof args.query !== 'string' || typeof args.case_sensitive !== 'boolean') {
@@ -836,8 +841,8 @@ export async function runAgentTool(
     }
     return stringifyResult(
       await runPythonScript(
-        environmentFolder.path,
-        folderPaths,
+        getEnvironmentFolder(project).path,
+        projectFolderPaths(project),
         folder.path,
         path,
         argv,
@@ -847,7 +852,7 @@ export async function runAgentTool(
   }
   if (toolCall.function.name === 'python_list_symbols') {
     return stringifyResult(
-      await listPythonSymbols(environmentFolder.path, folder.path, path, runtime?.signal),
+      await listPythonSymbols(getEnvironmentFolder(project).path, folder.path, path, runtime?.signal),
     )
   }
   if (toolCall.function.name === 'project_tree') {
@@ -1039,7 +1044,7 @@ export function createAgentTools(project: Project, networkAccessEnabled = false,
     ...frontendTools,
     ...gitTools,
     ...dockerTools,
-    { type: 'function', function: { name: 'project_tree', description: 'Return a filtered directory tree from one project folder.', parameters: { type: 'object', properties: { ...pathProperties, max_depth: { type: 'integer', minimum: 0, maximum: 8 } }, required: [...pathRequired, 'max_depth'], additionalProperties: false } } },
+    { type: 'function', function: { name: 'project_tree', description: 'Return a filtered directory tree. Build and cache directories are collapsed unless requested directly. Start shallow, then inspect relevant source paths.', parameters: { type: 'object', properties: { ...pathProperties, max_depth: { type: 'integer', minimum: 0, maximum: 8 } }, required: [...pathRequired, 'max_depth'], additionalProperties: false } } },
     { type: 'function', function: { name: 'project_search_text', description: 'Search text across all or selected project folders using a JavaScript regular expression.', parameters: { type: 'object', properties: { query: { type: 'string' }, file_pattern: { type: ['string', 'null'], description: 'Optional relative glob such as **/*.py.' }, case_sensitive: { type: 'boolean' }, folder_ids: { type: 'array', items: folderId, uniqueItems: true, description: 'Optional folder IDs. Omit to search all project folders.' } }, required: ['query', 'case_sensitive'], additionalProperties: false } } },
   ]
 }

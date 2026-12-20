@@ -60,7 +60,8 @@ function formatCommandDuration(seconds: number): string {
 }
 
 export function isValidAgentLimits(value: AgentLimitsConfig): boolean {
-  return Number.isInteger(value.modelRequestsPerRound) &&
+  return (value.tokensPerRound === undefined || (Number.isSafeInteger(value.tokensPerRound) && value.tokensPerRound >= 0)) &&
+    Number.isInteger(value.modelRequestsPerRound) &&
     value.modelRequestsPerRound >= 1 && value.modelRequestsPerRound <= maximumAgentLimit &&
     Number.isInteger(value.toolCallsPerRequest) &&
     value.toolCallsPerRequest >= 1 && value.toolCallsPerRequest <= maximumAgentLimit
@@ -100,6 +101,10 @@ export function AgentLimitsFields({ value, disabled, onChange }: {
           value={String(value.modelRequestsPerRound)}
           onChange={(_, data) => onChange({ modelRequestsPerRound: Number(data.value) })}
         />
+      </Field>
+      <Field label={t('tokensPerRound')} hint={t('tokensPerRoundHint')}>
+        <Input disabled={disabled} min={0} type="number" value={String(value.tokensPerRound ?? 0)}
+          onChange={(_, data) => onChange({ tokensPerRound: Number(data.value) })} />
       </Field>
       <Field label={t('toolCallsPerRequest')} hint={t('toolCallsPerRequestHint')} required>
         <Input

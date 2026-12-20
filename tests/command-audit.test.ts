@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { defaultModelConfig, type ModelChainMember, type RuntimeModelConfig } from '../src/shared/types'
+import { createAgentRuntime } from '../src/core/runtime/agent-runtime'
+import type { RunEventPayload } from '../src/shared/task-run'
 import { requestAuditVerdict } from '../src/main/command-audit'
 
 function member(id: string, modelName = id): ModelChainMember {
@@ -106,6 +108,31 @@ describe('command audit model groups', () => {
     expect(result.status).toBe('allow')
     expect(fetchMock).toHaveBeenCalledTimes(2)
     expect(JSON.parse(fetchMock.mock.calls[1][1].body).messages[0].content).toContain(options.command)
+  })
+
+  it('accounts for every audit transport attempt, retaining only reservations with unknown usage', async () => {
+    const kernel = createAgentRuntime({ taskId: 'task', runId: 'run', tokenLimit: 20_000, timeoutMs: 60_000,
+      maxDepth: 0, tools: [], budget: { requests: 1, attempts: 3, toolCalls: 1, children: 0 } })
+    const events: RunEventPayload[] = []
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(Response.json({ error: 'unsupported response_format', usage: { total_tokens: 5 } }, { status: 400 }))
+      .mockRejectedValueOnce(new Error('disconnected'))
+      .mockResolvedValueOnce(Response.json({ choices: [{ message: { content: '{"verdict":"allow"}' } }],
+        usage: { prompt_tokens: 50, completion_tokens: 10 } })))
+    try {
+      const result = await requestAuditVerdict({ ...options, target: target([member('first')]),
+        chargeAttempt: kernel.root.chargeAttempt, reserveTokens: kernel.root.reserveTokens,
+        onModelEvent: e => events.push(e) })
+      expect(result.status).toBe('allow')
+      const calls = events.filter(e => e.type === 'model-call')
+      expect(calls.map(e => e.phase)).toEqual(['started', 'failed', 'started', 'failed', 'started', 'finished'])
+      expect(calls.every(e => e.purpose === 'audit')).toBe(true)
+      expect(new Set(calls.map(e => e.callId)).size).toBe(3)
+      expect(calls.map(e => e.attempt)).toEqual([1, 1, 2, 2, 3, 3])
+      expect(calls[3].reservedTokens).toBeGreaterThan(800)
+      expect(kernel.tokensRemaining()).toBe(20_000 - 5 - calls[3].reservedTokens! - 60)
+      expect(kernel.remaining().attempts).toBe(0)
+    } finally { kernel.finish(kernel.root.agentId, 'completed') }
   })
 
   it('drops JSON mode only for explicit incompatibility and resets it on failover', async () => {

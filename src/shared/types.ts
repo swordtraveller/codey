@@ -195,6 +195,8 @@ export const defaultContextManagementConfig: ContextManagementConfig = {
 export const maximumAgentLimit = 100
 
 export type AgentLimitsConfig = {
+  /** Shared by all agents and attempts. Omitted or zero disables this additional cap. */
+  tokensPerRound?: number
   modelRequestsPerRound: number
   toolCallsPerRequest: number
 }

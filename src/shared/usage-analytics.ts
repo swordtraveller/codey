@@ -29,9 +29,9 @@ export type UsageAnalytics = {
   calendarRange?: { from: string; to: string; firstRecordedDate?: string }
 }
 const tokenFields = ['inputTokens', 'outputTokens', 'totalTokens', 'cachedInputTokens', 'reasoningOutputTokens'] as const
-const empty = (): UsageTotals => ({ calls: 0, completeCalls: 0, partialCalls: 0, unknownCalls: 0,
+export const emptyUsageTotals = (): UsageTotals => ({ calls: 0, completeCalls: 0, partialCalls: 0, unknownCalls: 0,
   inputTokens: null, outputTokens: null, totalTokens: null, cachedInputTokens: null, reasoningOutputTokens: null })
-function add(totals: UsageTotals, usage?: ModelUsage): void {
+export function addUsage(totals: UsageTotals, usage?: ModelUsage): void {
   totals.calls += 1
   if (!usage) { totals.unknownCalls += 1; return }
   const complete = usage.inputTokens !== undefined && usage.outputTokens !== undefined
@@ -60,12 +60,12 @@ export function aggregateUsageEvents(events: readonly TaskRunEvent[], query: Usa
   }
   if (query.calendar !== undefined) ({ from, to } = calendarRange(query.calendar, now))
   const bounded = days !== 'all' || query.date !== undefined || query.calendar !== undefined
-  const totals = empty()
+  const totals = emptyUsageTotals()
   const daily = new Map<string, UsageTotals & { date: string }>()
   if (bounded) {
     for (const day = new Date(from); day < to; day.setDate(day.getDate() + 1)) {
       const date = dayKey(day)
-      daily.set(date, { date, ...empty() })
+      daily.set(date, { date, ...emptyUsageTotals() })
     }
   }
   type Call = Extract<TaskRunEvent, { type: 'model-call' }>
@@ -94,14 +94,14 @@ export function aggregateUsageEvents(events: readonly TaskRunEvent[], query: Usa
     const specificModel = event.modelLabel || start?.modelLabel || modelName
     const key = JSON.stringify(dimension === 'provider' ? identity : dimension === 'modelName' ? [modelName]
       : [identity, modelId ? ['id', modelId] : ['legacy', modelName]])
-    const group = groups.get(key) ?? { key, provider: '', modelName: '', specificModel: '', ...empty() }
+    const group = groups.get(key) ?? { key, provider: '', modelName: '', specificModel: '', ...emptyUsageTotals() }
     group.provider = dimension === 'modelName' ? '' : provider
     group.modelName = dimension === 'provider' ? '' : modelName
     group.specificModel = dimension === 'specificModel' ? specificModel : ''
     const date = dayKey(at)
-    const day = daily.get(date) ?? { date, ...empty() }
+    const day = daily.get(date) ?? { date, ...emptyUsageTotals() }
     const usage = isModelUsage(event.usage) ? event.usage : undefined
-    add(totals, usage); add(group, usage); add(day, usage)
+    addUsage(totals, usage); addUsage(group, usage); addUsage(day, usage)
     groups.set(key, group); daily.set(date, day)
   }
   return { generatedAt: now.toISOString(), timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
