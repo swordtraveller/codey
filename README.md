@@ -16,6 +16,8 @@ With network access enabled, `web_search` uses DuckDuckGo and falls back to Bing
 
 Selected sources receive the same query. The tool returns up to eight distinct URLs with source labels and reports failures separately. Never include private data in a query.
 
+In the desktop app, Bing uses a separate, in-memory Electron session. The first search loads the Bing results page with its scripts and styles in a sandbox, then reads the results in that session. It does not use your browser profile or sign-in. This also applies when DuckDuckGo falls back to Bing.
+
 `web_open` returns the requested and final URLs, redirect flag, HTTP status, content type, page title, text, and a list of distinct HTML links with their labels and absolute URLs. A link can be passed to `web_open` in a separate call. Opening a page does not execute scripts or fetch linked pages or assets. The `truncated` flag indicates when the response or extracted fields were shortened to fit tool limits.
 
 <img src="docs/assets/codey_conversation_image_input_screenshot.png" style="width: 60dvw; height: auto;" />

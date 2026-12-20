@@ -1,3 +1,4 @@
+import { fetchBingSearch } from './bing-search'
 import { cleanHtml, decodeHtml, fetchWebResponse, readWebText, validateWebUrl } from './web'
 
 const sources = ['duckduckgo', 'bing', 'github', 'github_issues', 'stackoverflow'] as const
@@ -103,7 +104,10 @@ function parseApi(source: 'github' | 'github_issues' | 'stackoverflow', text: st
 
 async function searchSource(source: Source, query: string, signal?: AbortSignal): Promise<Result[]> {
   if (source === 'stackoverflow' && Date.now() < stackBackoffUntil) throw new Error('Stack Exchange requested backoff; retry later')
-  const { response } = await fetchWebResponse(endpoint(source, query), signal)
+  const url = endpoint(source, query)
+  const response = source === 'bing' && process.versions.electron
+    ? await fetchBingSearch(url, signal)
+    : (await fetchWebResponse(url, signal)).response
   if (response.status !== 200) {
     void response.body?.cancel().catch(() => undefined)
     throw new Error(`Search unavailable (HTTP ${response.status})`)
