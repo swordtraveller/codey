@@ -3,6 +3,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { TaskRunJournal } from './task-run-journal'
+import { createDagToolProvider } from './dag-tool'
+import { isTaskRunEvent } from '../shared/task-run'
 import { applyTodoAction, createTodoToolProvider } from './todo-tool'
 import { parseTodoSnapshot } from '../shared/todo'
 import type { ToolCall } from './tools'
@@ -70,6 +72,18 @@ describe('TaskRun journal and Todo provider', () => {
     expect(events.map((event) => event.sequence)).toEqual([1, 2, 3, 4, 5, 6, 7, 8])
     expect(events.filter((event) => event.type === 'todo-snapshot')).toHaveLength(5)
     expect((await TaskRunJournal.open(path)).latestTodoItems('task1')[0].status).toBe('finished')
+  })
+
+  it('reopens legacy events alongside Agent-tagged Todo and DAG snapshots', async () => {
+    const { journal, path } = await temporaryJournal()
+    await journal.append('legacy', { type: 'run-started', taskId: 'task', userMessageId: 'user' })
+    await createTodoToolProvider(journal, 'run', 'task', 'agent').execute(call('todo', { action: 'get' }))
+    const dagCall = call('dag', { action: 'get' })
+    dagCall.function.name = 'dag'
+    await createDagToolProvider(journal, 'run', 'task', 'agent').execute(dagCall)
+    const events = (await TaskRunJournal.open(path)).all()
+    expect(events.map(event => event.agentId)).toEqual([undefined, 'agent', 'agent'])
+    expect(isTaskRunEvent({ ...events[1], agentId: '' })).toBe(false)
   })
 
   it('serializes concurrent writes', async () => {

@@ -1,3 +1,4 @@
+import type { AgentScope } from '../core/runtime/agent-runtime'
 import { abortable, readResponseText } from './abortable'
 import { parseModelUsage, type ModelUsage } from '../shared/model-usage'
 import { randomUUID } from 'node:crypto'
@@ -208,6 +209,11 @@ function abortError(): Error {
   const error = new Error('Operation stopped')
   error.name = 'AbortError'
   return error
+}
+
+function executionSignal(signal?: AbortSignal, agent?: AgentScope): AbortSignal | undefined {
+  if (!agent || signal === agent.signal) return signal
+  return signal ? AbortSignal.any([signal, agent.signal]) : agent.signal
 }
 
 function throwIfAborted(signal?: AbortSignal): void {
@@ -540,10 +546,11 @@ export async function requestCompletion(
   tools: object[],
   onUpdate?: (message: ResponseMessage) => void,
   signal?: AbortSignal,
-  runtime?: { traceId?: string; projectId?: string; conversationId?: string; requestIndex?: number; onRunEvent?: (event: RunEventPayload) => Promise<void>; failoverState?: ModelFailoverState },
+  runtime?: { agent?: AgentScope; traceId?: string; projectId?: string; conversationId?: string; requestIndex?: number; onRunEvent?: (event: RunEventPayload) => Promise<void>; failoverState?: ModelFailoverState },
   onModelChange?: (providerName: string, modelName: string) => void,
   onRequestEvent?: (event: ModelRequestEvent) => void,
 ): Promise<ChatResponse> {
+  signal = executionSignal(signal, runtime?.agent)
   let latestPartial: ResponseMessage | undefined
   const hasImageInput = messages.some((message) => (message.images?.length ?? 0) > 0)
   let lastFailure: CompletionError | undefined
@@ -568,6 +575,8 @@ export async function requestCompletion(
 
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       throwIfAborted(signal)
+      // One admission per provider attempt, including compatibility retries and failover.
+      runtime?.agent?.chargeAttempt()
       const modelCallId = randomUUID()
       const modelEvent = {
         callId: modelCallId,
@@ -791,6 +800,11 @@ export async function buildAgentContext(
   }
 }
 
+function interruptionMessage(agent?: AgentScope): string {
+  if (!agent?.signal.aborted || agent.snapshot().state === 'cancelled') return 'Stopped by user before completion'
+  return agent.signal.reason instanceof Error ? agent.signal.reason.message : 'Agent interrupted'
+}
+
 export async function develop(
   project: Project,
   config: RuntimeModelConfig,
@@ -800,6 +814,7 @@ export async function develop(
   onProgress?: (update: DevelopmentProgressUpdate) => void,
   onContextSnapshot?: (result: ContextResult, requestIndex: number, snapshot: ContextDebugSnapshot) => void,
   runtime?: {
+    agent?: AgentScope
     conversationId: string
     projectId?: string
     traceId?: string
@@ -841,6 +856,8 @@ export async function develop(
     }
   }
 
+  const agent = runtime?.agent
+  if (runtime && agent) runtime = { ...runtime, signal: executionSignal(runtime.signal, agent) }
   const writtenFiles: string[] = []
   // Live set of unlocked toolsets: find_hidden_toolset adds keywords at tool
   // runtime; the tool list is rebuilt for every model request so unlocked
@@ -864,10 +881,11 @@ export async function develop(
     ...(runtime?.dagProvider ? [runtime.dagProvider] : []),
     ...(runtime?.mcpProvider ? [runtime.mcpProvider] : []),
   ]
+  const toolName = (tool: object): string => (tool as { function?: { name?: string } }).function?.name ?? ''
   const buildTools = (): object[] => [
     ...externalToolProviders.flatMap((provider) => provider.tools),
     ...createAgentTools(project, networkAccessEnabled, runtime?.commandExecution, runtime?.shellDetection, [...unlockedToolsets]),
-  ]
+  ].filter(tool => !agent || agent.allowsTool(toolName(tool)))
   let tools = buildTools()
   const projectDetections = await detectProjectFolders(project.folders)
   const systemMessage = createAgentSystemMessage(project, networkAccessEnabled, hotLongTermConfig, enabledSkills, enabledKnowledgeBases)
@@ -911,7 +929,8 @@ export async function develop(
       // header placement for instruction following); any tool-call response
       // on the last request is rejected without execution (handled below),
       // so the round always ends with a resumable text summary.
-      const requestsRemaining = agentLimits.modelRequestsPerRound - requestIndex
+      const localRemaining = agentLimits.modelRequestsPerRound - requestIndex
+      const requestsRemaining = Math.min(localRemaining, agent?.beginRequest() ?? localRemaining)
       const isFinalRequest = requestsRemaining <= 1
       const budgetWarningMessage: ContextMessage | null = isFinalRequest
         ? {
@@ -1054,6 +1073,8 @@ export async function develop(
         data: { requestIndex, hotMessages: managed.messages.length, warmMessages: managed.warmMessages.length,
           summaryArtifacts: managed.summaryArtifacts.length, preparedInputTokens: managed.metrics.compressedTokens },
       })
+      // A hidden tool unlocked mid-batch is not authorized until the next request.
+      const registered = new Set(tools.map(toolName).filter(Boolean))
       let response: ChatResponse
       try {
           response = await requestCompletion(config, requestMessages, tools, (message) => {
@@ -1199,6 +1220,7 @@ export async function develop(
           ? {
               ...runtime.commandRuntime,
               onReviewStep: (step: CommandReviewStep): void => {
+                if (runtime?.signal?.aborted) return
                 liveReviewSteps.push(step)
                 const write = runtime?.onRunEvent?.({ type: 'approval', toolCallId: toolCall.id,
                   stage: step.stage, outcome: step.outcome, detail: step.detail })
@@ -1209,8 +1231,10 @@ export async function develop(
           : runtime?.commandRuntime
         try {
           throwIfAborted(runtime?.signal)
-          const providerResult = await executeAgentToolProviders(externalToolProviders, toolCall, runtime?.signal)
-          content = providerResult ?? await runAgentTool(
+          agent?.chargeTool(toolCall.function.name, registered)
+          const providerResult = await abortable(executeAgentToolProviders(externalToolProviders, toolCall, runtime?.signal), runtime?.signal)
+          throwIfAborted(runtime?.signal)
+          content = providerResult ?? await abortable(runAgentTool(
             project,
             toolCall,
             writtenFiles,
@@ -1221,6 +1245,7 @@ export async function develop(
                 // Always update the in-memory set and rebuild the tool list so
                 // unlocked tools appear in the very next request; the runtime
                 // callback additionally persists the unlock.
+                if (runtime?.signal?.aborted) return
                 unlockedToolsets.add(keyword)
                 tools = buildTools()
                 runtime?.onToolsetUnlocked?.(keyword)
@@ -1232,12 +1257,12 @@ export async function develop(
             networkAccessEnabled,
             runtime?.commandExecution,
             commandRuntimeWithSteps,
-          )
+          ), runtime?.signal)
           isError = toolResultHasFailure(content)
         } catch (error) {
           if (runtime?.signal?.aborted) {
             for (const pending of toolCalls.slice(index)) {
-              const stoppedContent = 'Stopped by user before completion'
+              const stoppedContent = interruptionMessage(agent)
               history.push({
                 role: 'tool',
                 tool_call_id: pending.id,
@@ -1302,7 +1327,7 @@ export async function develop(
         await runtime?.onCheckpoint?.(toStoredMessages(history), failoverState.currentModelId)
         if (runtime?.signal?.aborted) {
           for (const pending of toolCalls.slice(index + 1)) {
-            const stoppedContent = 'Stopped by user before completion'
+            const stoppedContent = interruptionMessage(agent)
             history.push({
               role: 'tool',
               tool_call_id: pending.id,
@@ -1332,7 +1357,8 @@ export async function develop(
     }
     throw new Error('The conversation round exceeded the configured model-request limit')
   } catch (error) {
-    const stopped = runtime?.signal?.aborted === true
+    const aborted = runtime?.signal?.aborted === true
+    const stopped = aborted && (!agent?.signal.aborted || agent.snapshot().state === 'cancelled')
     return {
       writtenFiles,
       agentMessages: toStoredMessages(history),
@@ -1341,7 +1367,7 @@ export async function develop(
       summaryArtifacts,
       lastUsedModelId: failoverState.currentModelId,
       stopped,
-      error: stopped ? undefined : error instanceof Error ? error.message : 'Request failed',
+      error: stopped ? undefined : aborted ? interruptionMessage(agent) : error instanceof Error ? error.message : 'Request failed',
     }
   } finally {
     contextWorker.dispose()

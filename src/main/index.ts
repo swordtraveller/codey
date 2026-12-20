@@ -1,3 +1,5 @@
+import { createAgentRuntime } from '../core/runtime/agent-runtime'
+import { runBudget } from './agent-limits'
 import { RunCheckpoint, removeRunSnapshot, snapshotMessages } from './run-checkpoint'
 import { finishConversationRun, runCheckpointPath } from './workspace'
 import { abortable } from './abortable'
@@ -582,14 +584,21 @@ function requestCommandApproval(
     auditNote?: string
   },
   context: ApprovalContext,
+  signal?: AbortSignal,
 ): Promise<{ approved: boolean; timeoutSeconds: number }> {
-  if (!mainWindow || mainWindow.isDestroyed()) {
+  if (signal?.aborted || !mainWindow || mainWindow.isDestroyed()) {
     return Promise.resolve({ approved: false, timeoutSeconds: request.timeoutSeconds })
   }
   const targetWindow = mainWindow
   const requestId = randomUUID()
   return new Promise((resolve) => {
+    const cancel = (): void => {
+      pendingCommandApprovals.delete(requestId)
+      resolve({ approved: false, timeoutSeconds: request.timeoutSeconds })
+    }
+    signal?.addEventListener('abort', cancel, { once: true })
     pendingCommandApprovals.set(requestId, (response) => {
+      signal?.removeEventListener('abort', cancel)
       if (response.memory) {
         void applyApprovalMemory(request.command, response.memory, context)
           .catch((error) => log.warn('command.review.memory.failed', { requestId, error }))
@@ -778,17 +787,6 @@ async function developProject(
     ruleLayers.push({ level: 'project', rules: project.commandExecutionDefault.review.contentRules })
   }
   ruleLayers.push({ level: 'global', rules: appConfig.commandReviewGlobal.contentRules })
-  const commandRuntime: CommandExecutorRuntime | undefined = appConfig.developerMode
-    ? {
-        conversationId,
-        signal,
-        sessionModelName: modelConfig.modelName,
-        ruleLayers,
-        resolveAuditModel: async (configId) => resolveAuditModelTarget(appConfig, configId),
-        requestConfirmation: (request) => requestCommandApproval(request, { projectId, conversationId }),
-        recordDecision: (entry) => appendCommandReviewHistory({ ...entry, projectId, conversationId }),
-      }
-    : undefined
   if (conversation.modelConfigId && !isContextConfigValidForModel(contextConfig, modelConfig.modelMaxContext)) {
     return {
       project,
@@ -850,10 +848,33 @@ async function developProject(
     checkpoint.update(update)
     onProgress?.(update)
   }
+  const reviewers = commandExecution.review?.reviewers
+  const auditModel = reviewers?.auditModel && reviewers.auditModelConfigId
+    ? resolveAuditModelTarget(appConfig, reviewers.auditModelConfigId) : undefined
+  // Phase A: no delegation entry point. One root per explicit user run (including continuations).
+  const kernel = createAgentRuntime({
+    taskId, runId, signal, tools: 'registered', maxDepth: 0,
+    timeoutMs: 24 * 60 * 60 * 1000,
+    budget: runBudget(agentLimits, modelConfig, auditModel),
+  })
+  const agent = kernel.root
+  const { agentId } = agent
+  const commandRuntime: CommandExecutorRuntime | undefined = appConfig.developerMode
+    ? {
+        conversationId,
+        signal: agent.signal,
+        chargeAuditAttempt: agent.chargeAttempt,
+        sessionModelName: modelConfig.modelName,
+        ruleLayers,
+        resolveAuditModel: async (configId) => configId === reviewers?.auditModelConfigId ? auditModel : undefined,
+        requestConfirmation: (request) => requestCommandApproval(request, { projectId, conversationId }, agent.signal),
+        recordDecision: (entry) => appendCommandReviewHistory({ ...entry, projectId, conversationId }),
+      }
+    : undefined
   let runStarted = false
   let runFinished = false
   try {
-    await journal.append(runId, { type: 'run-started', userMessageId, taskId, continuedFromRunId })
+    await journal.append(runId, { type: 'run-started', agentId, userMessageId, taskId, continuedFromRunId })
     runStarted = true
     const roundId = runId
     const roundCount = conversation.agentMessages.filter((message) => message.role === 'user').length + 1
@@ -888,7 +909,7 @@ async function developProject(
     const mcpProvider = await createMcpToolProvider(
       appConfig.mcpServers,
       project.folders[0]?.path,
-      signal,
+      agent.signal,
       (server, error) => log.warn('mcp.connect.failed', {
         serverId: server.id,
         serverName: server.name,
@@ -914,7 +935,7 @@ async function developProject(
           conversationId,
           projectId,
           traceId,
-          signal,
+          agent,
           latestUserMessageId: userMessageId,
           lastUsedModelId: conversation.lastUsedModelId,
           allowCustomStrategy,
@@ -926,11 +947,11 @@ async function developProject(
           enabledSkills,
           enabledKnowledgeBases,
           mcpProvider,
-          todoProvider: createTodoToolProvider(journal, runId, taskId),
-          dagProvider: createDagToolProvider(journal, runId, taskId),
+          todoProvider: createTodoToolProvider(journal, runId, taskId, agentId),
+          dagProvider: createDagToolProvider(journal, runId, taskId, agentId),
           onRunEvent: async (payload) => {
             await checkpoint.flush()
-            await journal.append(runId, payload)
+            await journal.append(runId, { ...payload, agentId })
           },
           onCheckpoint: (messages, modelId) => checkpoint.saveContext(messages, modelId),
           hotLongTermContent: conversation.hotLongTermContent ?? '',
@@ -948,6 +969,12 @@ async function developProject(
         },
         appConfig.networkAccessEnabled,
       )
+      kernel.finish(agentId, result.error ? 'failed' : 'completed')
+      const state = agent.snapshot().state
+      if (state === 'cancelled') result = { ...result, stopped: true, error: undefined }
+      if (state === 'timeout' || state === 'budget_exhausted') {
+        result = { ...result, stopped: false, error: agent.signal.reason.message }
+      }
     } finally {
       // Resource cleanup must not prevent persisting the turn or releasing the UI.
       if (mcpProvider.close) {
@@ -987,7 +1014,7 @@ async function developProject(
     await checkpoint.close()
     project = await finishConversationRun(projectId, conversationId, finalSnapshot, turn)
     runFinished = true
-    await journal.append(runId, { type: 'run-finished', status: result.stopped ? 'stopped' : result.error ? 'failed' : 'normal', error: result.error })
+    await journal.append(runId, { type: 'run-finished', agentId, status: result.stopped ? 'stopped' : result.error ? 'failed' : 'normal', error: result.error })
     runFinished = true
     await removeRunSnapshot(checkpointPath).catch((error) => log.warn('conversation.checkpoint.cleanup-failed', error))
     for (const message of snapshotMessages(finalSnapshot)) {
@@ -1021,7 +1048,7 @@ async function developProject(
     if (!runFinished) {
       const message = error instanceof Error && error.message ? error.message : 'Development failed'
       if (runStarted) {
-        await journal.append(runId, { type: 'run-finished', status: signal?.aborted ? 'stopped' : 'failed', error: message })
+        await journal.append(runId, { type: 'run-finished', agentId, status: signal?.aborted ? 'stopped' : 'failed', error: message })
           .catch((journalError) => log.error('task-run.finish.write-failed', journalError))
       }
       try {
@@ -1037,6 +1064,8 @@ async function developProject(
       }
     }
     throw error
+  } finally {
+    kernel.finish(agentId, 'failed')
   }
 }
 

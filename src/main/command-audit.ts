@@ -1,3 +1,4 @@
+import { abortable } from './abortable'
 import type { ModelConfig, RuntimeModelConfig, ModelChainMember, CommandReviewStep } from '../shared/types'
 
 export type AuditModelTarget = ModelConfig | RuntimeModelConfig
@@ -77,6 +78,7 @@ export async function requestAuditVerdict(options: {
   target: AuditModelTarget
   sessionModelName?: string
   signal?: AbortSignal
+  chargeAttempt?: () => void
   onStep?: (step: CommandReviewStep) => void
 }): Promise<AuditResult> {
   const { target, signal } = options
@@ -128,6 +130,8 @@ export async function requestAuditVerdict(options: {
           if (controller.signal.aborted) return stopped()
           if (memberController.signal.aborted) { lastReason = 'member time limit exceeded'; break }
           report(label + ': attempt ' + attempt + '/' + maxAttempts)
+          if (controller.signal.aborted) return stopped()
+          options.chargeAttempt?.()
           try {
             const body: Record<string, unknown> = {
               model: member.modelName,
@@ -137,13 +141,13 @@ export async function requestAuditVerdict(options: {
               temperature: 0,
             }
             if (jsonModeSupported) body.response_format = { type: 'json_object' }
-            const response = await fetch(member.baseUrl.replace(/\/+$/, '') + '/chat/completions', {
+            const response = await abortable(fetch(member.baseUrl.replace(/\/+$/, '') + '/chat/completions', {
               method: 'POST',
               headers: { 'content-type': 'application/json', authorization: 'Bearer ' + member.apiKey },
               body: JSON.stringify(body), signal: memberController.signal,
-            })
+            }), memberController.signal, late => { void late.body?.cancel().catch(() => undefined) })
             if (!response.ok) {
-              const detail = await response.text()
+              const detail = await abortable(response.text(), memberController.signal)
               if (controller.signal.aborted) return stopped()
               // Drop JSON mode only for an explicit unsupported-parameter error.
               if (jsonModeSupported && [400, 422].includes(response.status) &&
@@ -156,7 +160,7 @@ export async function requestAuditVerdict(options: {
               }
               throw new Error('HTTP ' + response.status)
             }
-            const payload = await response.json() as { choices?: Array<{ message?: { content?: unknown; refusal?: unknown } }> }
+            const payload = await abortable(response.json(), memberController.signal) as { choices?: Array<{ message?: { content?: unknown; refusal?: unknown } }> }
             if (controller.signal.aborted) return stopped()
             if (memberController.signal.aborted) throw new Error('member time limit exceeded')
             const message = payload.choices?.[0]?.message

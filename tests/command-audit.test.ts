@@ -138,6 +138,16 @@ describe('command audit model groups', () => {
     expect(fetchMock).toHaveBeenCalledTimes(alreadyAborted ? 0 : 1)
   })
 
+  it('stops waiting on cancellation even when the audit transport ignores its signal', async () => {
+    const controller = new AbortController()
+    const fetchMock = vi.fn(() => new Promise<Response>(() => {}))
+    vi.stubGlobal('fetch', fetchMock)
+    const pending = requestAuditVerdict({ ...options, target: target(), signal: controller.signal })
+    controller.abort()
+    await expect(pending).resolves.toMatchObject({ status: 'aborted' })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
   it('fails over after a member timeout and cleans timers', async () => {
     vi.useFakeTimers()
     const fetchMock = vi.fn().mockImplementationOnce(pendingUntilAborted).mockResolvedValueOnce(allow())

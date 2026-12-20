@@ -4,7 +4,7 @@ import { isTodoSnapshot, type TodoSnapshot } from './todo'
 
 /** Run is an execution attempt; a normal end does not assert that the user's goal was verified. */
 export type TaskRunStatus = 'running' | 'normal' | 'failed' | 'stopped'
-export type RunEventPayload =
+export type RunEventPayload = { agentId?: string } & (
   | { type: 'run-started'; userMessageId: string; taskId: string; continuedFromRunId?: string }
   | { type: 'run-finished'; status: Exclude<TaskRunStatus, 'running'>; error?: string }
   | {
@@ -33,6 +33,7 @@ export type RunEventPayload =
   | { type: 'validation'; toolCallId: string; status: string }
   | { type: 'dag-snapshot'; toolCallId: string; taskId: string; snapshot: DagSnapshot }
   | { type: 'todo-snapshot'; toolCallId: string; taskId: string; snapshot: TodoSnapshot }
+)
 
 export type TaskRunEvent = RunEventPayload & {
   version: 1
@@ -50,6 +51,7 @@ export function isTaskRunEvent(value: unknown): value is TaskRunEvent {
   const optionalText = (key: string): boolean => event[key] === undefined || typeof event[key] === 'string'
   if (event.version !== 1 || !Number.isInteger(event.sequence) || Number(event.sequence) < 1
     || !text('id') || !text('runId') || !text('at') || !Number.isFinite(Date.parse(String(event.at)))) return false
+  if (event.agentId !== undefined && !text('agentId')) return false
   switch (event.type) {
     case 'run-started': return text('userMessageId') && text('taskId') && optionalText('continuedFromRunId')
     case 'run-finished': return ['normal', 'failed', 'stopped'].includes(String(event.status)) && optionalText('error')

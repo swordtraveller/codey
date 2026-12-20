@@ -1,7 +1,10 @@
+import { createAgentRuntime } from '../src/core/runtime/agent-runtime'
+import { runBudget } from '../src/main/agent-limits'
+import { requestAuditVerdict } from '../src/main/command-audit'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { defaultContextManagementConfig, defaultModelConfig, type Project } from '../src/shared/types'
 import type { CommandExecutorRuntime } from '../src/main/command-executor'
-import type { AgentToolProvider } from '../src/main/agent-tool-provider'
+import { executeAgentToolProviders, type AgentToolProvider } from '../src/main/agent-tool-provider'
 import type { RunEventPayload } from '../src/shared/task-run'
 
 // Real workers initialize their tokenizer; allow for parallel CI startup load.
@@ -364,5 +367,114 @@ describe('unresponsive model transport cancellation', () => {
     expect(result.timeline).toContainEqual({ type: 'block', block: { type: 'content', content: 'Saved partial reply' } })
     expect(result.agentMessages.at(-1)).toMatchObject({ role: 'assistant', content: 'Saved partial reply' })
     expect(cancel).toHaveBeenCalledOnce()
+  })
+})
+
+describe('Agent kernel admissions through the execution loop', () => {
+  const limits = { modelRequestsPerRound: 3, toolCallsPerRequest: 2 }
+  const todo = { type: 'function', function: { name: 'todo' } }
+  const start = (budget = runBudget(limits, model), tools: string[] = ['todo']) => createAgentRuntime({
+    taskId: 'task', runId: 'run', maxDepth: 0, timeoutMs: 30_000, tools, budget,
+  })
+
+  it('preserves logical round limits but charges compatibility, retry and audit attempts separately', async () => {
+    const budget = runBudget(limits, model, model)
+    expect(budget).toEqual({ requests: 3, attempts: 27, toolCalls: 6, children: 0 })
+    const kernel = start(budget)
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response('stream_options unsupported', { status: 400 }))
+      .mockResolvedValueOnce(new Response('unavailable', { status: 503 }))
+      .mockResolvedValueOnce(response({ content: 'Done' }))
+      .mockResolvedValueOnce(new Response('unsupported response_format', { status: 422 }))
+      .mockResolvedValueOnce(Response.json({ choices: [{ message: { content: '{"verdict":"allow"}' } }] }))
+    vi.stubGlobal('fetch', fetchMock)
+    const result = await develop(project, model, contextConfig, limits, history, undefined, undefined,
+      { conversationId: 'conversation', agent: kernel.root })
+    expect(result.error).toBeUndefined()
+    expect(kernel.remaining()).toMatchObject({ requests: 2, attempts: 24 })
+    const verdict = await requestAuditVerdict({
+      target: model, command: 'echo test', workspacePath: '.', environment: 'test', sessionModelName: 'other',
+      timeoutSeconds: 60, durationGateSeconds: 120, signal: kernel.root.signal, chargeAttempt: kernel.root.chargeAttempt,
+    })
+    expect(verdict.status).toBe('allow')
+    expect(kernel.remaining()).toEqual({ ...budget, requests: 2, attempts: 22 })
+    expect(fetchMock).toHaveBeenCalledTimes(5)
+    kernel.finish(kernel.root.agentId, 'completed')
+  })
+
+  it('does not send a retry or failover after the last attempt, even for a compatibility error', async () => {
+    const kernel = start({ ...runBudget(limits, model), attempts: 1 })
+    const fetchMock = vi.fn().mockResolvedValueOnce(new Response('stream_options unsupported', { status: 400 }))
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(requestCompletion({ ...model, chain: [...model.chain, { ...model.chain[0], modelId: 'backup' }] },
+      history, [], undefined, kernel.root.signal, { agent: kernel.root })).rejects.toThrow('budget exhausted')
+    expect(fetchMock).toHaveBeenCalledOnce()
+    expect(kernel.root.snapshot().state).toBe('budget_exhausted')
+  })
+
+  it('filters the advertised tools and blocks a fabricated call before the external provider runs', async () => {
+    const kernel = start(runBudget(limits, model), [])
+    const execute = vi.fn(async () => 'unexpected')
+    const fetchMock = vi.fn().mockResolvedValueOnce(response(toolDelta('denied'))).mockResolvedValueOnce(response({ content: 'Done' }))
+    vi.stubGlobal('fetch', fetchMock)
+    const result = await develop(project, model, contextConfig, limits, history, undefined, undefined,
+      { conversationId: 'conversation', agent: kernel.root, todoProvider: { tools: [todo], execute } })
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body).tools).toEqual([])
+    expect(execute).not.toHaveBeenCalled()
+    expect(result.agentMessages.find(message => message.role === 'tool')?.content).toContain('Tool not permitted')
+    expect(kernel.remaining().toolCalls).toBe(5)
+    kernel.finish(kernel.root.agentId, 'completed')
+  })
+
+  it('pairs pending calls and reports exhaustion rather than a user stop when the tool budget is spent', async () => {
+    const kernel = start({ ...runBudget(limits, model), toolCalls: 1 })
+    const execute = vi.fn(async () => 'ok')
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(response(toolDelta('first', 'second'))))
+    const result = await develop(project, model, contextConfig, limits, history, undefined, undefined,
+      { conversationId: 'conversation', agent: kernel.root, todoProvider: { tools: [todo], execute } })
+    expect(execute).toHaveBeenCalledOnce()
+    expect(result.stopped).toBe(false)
+    expect(result.error).toContain('budget exhausted')
+    expect(result.agentMessages.filter(m => m.role === 'tool').map(m => m.content)).toEqual(['ok', result.error])
+  })
+
+  it('cancels an in-flight provider request even when a separate caller signal was supplied', async () => {
+    const kernel = start()
+    const caller = new AbortController()
+    const fetchMock = vi.fn(() => new Promise<Response>(() => {}))
+    vi.stubGlobal('fetch', fetchMock)
+    const pending = requestCompletion(model, history, [], undefined, caller.signal, { agent: kernel.root })
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledOnce())
+    kernel.cancel(kernel.root.agentId)
+    await expect(pending).rejects.toThrow('Operation stopped')
+    expect(caller.signal.aborted).toBe(false)
+    expect(fetchMock).toHaveBeenCalledOnce()
+  })
+
+  it('does not fall through to another provider after cancellation', async () => {
+    const kernel = start()
+    const next = vi.fn(async () => 'unexpected')
+    const pending = executeAgentToolProviders([
+      { tools: [], execute: async () => { kernel.cancel(kernel.root.agentId); return undefined } },
+      { tools: [], execute: next },
+    ], { id: 'call', type: 'function', function: { name: 'todo', arguments: '{}' } }, kernel.root.signal)
+    await expect(pending).rejects.toThrow('cancelled')
+    expect(next).not.toHaveBeenCalled()
+  })
+
+  it('stops waiting for an uncooperative tool and ignores its late value', async () => {
+    const kernel = start()
+    let release!: (value: string) => void
+    const execute = vi.fn(() => new Promise<string>(resolve => { release = resolve }))
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(response(toolDelta('blocked'))))
+    const pending = develop(project, model, contextConfig, limits, history, undefined, undefined,
+      { conversationId: 'conversation', agent: kernel.root, todoProvider: { tools: [todo], execute } })
+    await vi.waitFor(() => expect(execute).toHaveBeenCalledOnce(), { timeout: 15_000 })
+    kernel.cancel(kernel.root.agentId)
+    const result = await pending
+    release('late output')
+    await Promise.resolve()
+    expect(result.stopped).toBe(true)
+    expect(result.agentMessages.at(-1)?.content).toBe('Stopped by user before completion')
   })
 })
