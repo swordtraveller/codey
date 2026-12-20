@@ -781,13 +781,23 @@ h1 {
 
 .message-card-header {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-end;
   min-height: 24px;
   margin: -6px -8px 4px;
 }
 
+.message-translation {
+  border-top: 1px solid color-mix(in srgb, currentColor 25%, transparent);
+  margin-top: 8px;
+  padding-top: 8px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .message-card-header time {
+  margin-right: auto;
   color: #8a8a8a;
   font-size: 11px;
 }

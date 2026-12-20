@@ -60,6 +60,7 @@ import { createDagToolProvider } from './dag-tool'
 import { createTodoToolProvider } from './todo-tool'
 import { createHotLongTermTools } from './hot-long-term'
 import { getAppIconPath } from './app-icon'
+import { translateMessage } from './translation'
 import { checkForUpdates, latestReleasePageUrl } from './update-check'
 import { readConfig, saveConfig, saveSidebarSort } from './config'
 import type { CommandExecutorRuntime, CommandReviewDecision } from './command-executor'
@@ -1326,6 +1327,8 @@ app.whenReady().then(async () => {
 
   ipcMain.handle('config:get', () => readConfig())
   ipcMain.handle('app:get-version', () => app.getVersion())
+  ipcMain.handle('translation:translate', (_, content: string) =>
+    translateMessage(content, (url, init) => net.fetch(url, init)))
   ipcMain.handle('updates:check', () => checkForUpdates(app.getVersion()))
   ipcMain.handle('updates:open-latest-release-page', () => shell.openExternal(latestReleasePageUrl))
   ipcMain.handle('performance:get-status', () => getPerformanceTraceStatus())

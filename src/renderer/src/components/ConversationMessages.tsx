@@ -1,6 +1,7 @@
 import { Button } from '@fluentui/react-components'
 import { Component, memo, useCallback, useEffect, useMemo, useState, useSyncExternalStore, type ErrorInfo, type ReactNode, type RefObject } from 'react'
 import { useTranslation } from 'react-i18next'
+import type { TranslationResult } from '../../../shared/translation'
 import type {
   AssistantMessageBlock,
   ChatMessage,
@@ -194,15 +195,56 @@ function CompressionMessage({ compression }: { compression: ContextCompressionNo
   )
 }
 
-function AssistantContent({ content, createdAt, projectId, conversationId, messageId }: { content: string; createdAt?: string; projectId?: string; conversationId?: string; messageId?: string }): React.JSX.Element {
+let translationConfirmed = false
+
+function MessageBody({ content, createdAt, continueButton, copyTurnButton, streaming, children }: {
+  content: string
+  createdAt?: string
+  continueButton?: ReactNode
+  copyTurnButton?: ReactNode
+  streaming?: boolean
+  children: ReactNode
+}): React.JSX.Element {
   const { t } = useTranslation()
-  const fallback = <p>{content}</p>
   const timestamp = formatMessageTime(createdAt)
+  const [translation, setTranslation] = useState<{ source: string; result?: TranslationResult; hidden?: boolean }>()
+  const current = translation?.source === content ? translation : undefined
+  const pending = current !== undefined && !current.result
+
+  async function translate(): Promise<void> {
+    if (pending) return
+    if (current?.result?.ok) {
+      setTranslation({ ...current, hidden: !current.hidden })
+      return
+    }
+    if (!translationConfirmed && !window.confirm(t('translationConfirm'))) return
+    translationConfirmed = true
+    setTranslation({ source: content })
+    let result: TranslationResult
+    try {
+      result = await window.codey.translateMessage(content)
+    } catch {
+      result = { ok: false, error: 'translationFailed' }
+    }
+    setTranslation(previous => previous?.source === content ? { source: content, result } : previous)
+  }
 
   return (
-    <div className="message-card">
+    <>
       <div className="message-card-header">
         {timestamp && <time>{timestamp}</time>}
+        {continueButton}
+        <Button
+          appearance="subtle"
+          size="small"
+          title={t('onlineTranslation')}
+          disabled={streaming || pending || !content.trim()}
+          aria-expanded={Boolean(current && !current.hidden)}
+          onClick={translate}
+        >
+          {t('onlineTranslation')}
+        </Button>
+        {copyTurnButton}
         <Button
           aria-label={t('copyMessage')}
           appearance="subtle"
@@ -213,16 +255,33 @@ function AssistantContent({ content, createdAt, projectId, conversationId, messa
           {t('copy')}
         </Button>
       </div>
-      {looksLikeMarkdown(content) ? (
-        <MarkdownErrorBoundary fallback={fallback}>
-          <CodeReadMarkdown content={content} projectId={projectId} conversationId={conversationId} messageId={messageId} />
-        </MarkdownErrorBoundary>
-      ) : (
-        fallback
+      {children}
+      {current && !current.hidden && (
+        <div className="message-translation" role="status">
+          {!current.result ? t('translating') : current.result.ok ? current.result.text : t(current.result.error)}
+        </div>
       )}
+    </>
+  )
+}
+
+function AssistantContent({ content, createdAt, projectId, conversationId, messageId }: { content: string; createdAt?: string; projectId?: string; conversationId?: string; messageId?: string }): React.JSX.Element {
+  const fallback = <p>{content}</p>
+  return (
+    <div className="message-card">
+      <MessageBody content={content} createdAt={createdAt}>
+        {looksLikeMarkdown(content) ? (
+          <MarkdownErrorBoundary fallback={fallback}>
+            <CodeReadMarkdown content={content} projectId={projectId} conversationId={conversationId} messageId={messageId} />
+          </MarkdownErrorBoundary>
+        ) : (
+          fallback
+        )}
+      </MessageBody>
     </div>
   )
 }
+
 type FrontendServerToolResult = {
   serverId?: string
   status?: string
@@ -431,9 +490,10 @@ const ConversationMessage = memo(function ConversationMessage({
           <MemoAssistantContent content={message.content} createdAt={message.createdAt} projectId={projectId} conversationId={conversationId} messageId={message.id} />
         ) : (
           <div className="user-message-content">
-            <div className="message-card-header">
-              {formatMessageTime(message.createdAt) && <time>{formatMessageTime(message.createdAt)}</time>}
-              {showContinue && onContinue && (
+            <MessageBody
+              content={message.content}
+              createdAt={message.createdAt}
+              continueButton={showContinue && onContinue && (
                 <Button
                   aria-label={t('continue')}
                   appearance="subtle"
@@ -444,44 +504,36 @@ const ConversationMessage = memo(function ConversationMessage({
                   {t('continue')}
                 </Button>
               )}
-              {turnCompleted && messageTurn && (
+              copyTurnButton={turnCompleted && messageTurn && (
                 <Button
-                  aria-label={t('copyTurn')}
                   appearance="subtle"
                   size="small"
+                  aria-label={t('copyTurn')}
                   title={t('copyTurn')}
                   onClick={() => copyText(formatTurnForCopy(message, messageTurn as ConversationTurn, messages, t))}
                 >
                   {t('copyTurn')}
                 </Button>
               )}
-              <Button
-                aria-label={t('copyMessage')}
-                appearance="subtle"
-                size="small"
-                title={t('copyMessage')}
-                onClick={() => copyText(message.content)}
-              >
-                {t('copy')}
-              </Button>
-            </div>
-            {message.images?.length ? (
-              <div className="message-images">
-                {message.images.map((image) => (
-                  <img alt={image.name} key={image.id} src={image.dataUrl} />
-                ))}
-              </div>
-            ) : null}
-            {message.attachments?.length ? (
-              <div className="message-attachments">
-                {message.attachments.map((attachment) => (
-                  <span className={`message-attachment message-attachment-${attachment.kind}`} key={attachment.id}>
-                    {attachment.name}
-                  </span>
-                ))}
-              </div>
-            ) : null}
-            {message.content && <p>{message.content}</p>}
+            >
+              {message.images?.length ? (
+                <div className="message-images">
+                  {message.images.map((image) => (
+                    <img alt={image.name} key={image.id} src={image.dataUrl} />
+                  ))}
+                </div>
+              ) : null}
+              {message.attachments?.length ? (
+                <div className="message-attachments">
+                  {message.attachments.map((attachment) => (
+                    <span className={`message-attachment message-attachment-${attachment.kind}`} key={attachment.id}>
+                      {attachment.name}
+                    </span>
+                  ))}
+                </div>
+              ) : null}
+              {message.content && <p>{message.content}</p>}
+            </MessageBody>
           </div>
         )}
       </div>
@@ -563,24 +615,11 @@ export const ConversationMessages = memo(function ConversationMessages({
 
 
 function LiveAssistantContent({ content, createdAt }: { content: string; createdAt?: string }): React.JSX.Element {
-  const { t } = useTranslation()
-  const timestamp = formatMessageTime(createdAt)
-
   return (
     <div className="message-card">
-      <div className="message-card-header">
-        {timestamp && <time>{timestamp}</time>}
-        <Button
-          aria-label={t('copyMessage')}
-          appearance="subtle"
-          size="small"
-          title={t('copyMessage')}
-          onClick={() => copyText(content)}
-        >
-          {t('copy')}
-        </Button>
-      </div>
-      <p className="live-response-text">{content}</p>
+      <MessageBody content={content} createdAt={createdAt} streaming>
+        <p className="live-response-text">{content}</p>
+      </MessageBody>
     </div>
   )
 }

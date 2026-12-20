@@ -19,6 +19,7 @@ const suites = [
   'tests/model-config.test.ts',
   'tests/model-failover.test.ts',
   'tests/command-execution.test.ts',
+  'tests/translation.test.ts',
   'tests/context.test.ts',
   'tests/context-budgets.test.ts',
   'tests/code-reading.test.ts',

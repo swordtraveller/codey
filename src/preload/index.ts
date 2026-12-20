@@ -39,6 +39,7 @@ import type {
   ScreenshotSource,
 } from '../shared/types'
 import type { BridgeChannelStatus } from '../shared/bridge'
+import type { TranslationResult } from '../shared/translation'
 import type { UpdateCheckResult } from '../shared/update-check'
 
 contextBridge.exposeInMainWorld(
@@ -51,6 +52,7 @@ contextBridge.exposeInMainWorld(
   Object.freeze({
     getConfig: () => ipcRenderer.invoke('config:get'),
     getAppVersion: (): Promise<string> => ipcRenderer.invoke('app:get-version'),
+    translateMessage: (content: string): Promise<TranslationResult> => ipcRenderer.invoke('translation:translate', content),
     checkForUpdates: (): Promise<UpdateCheckResult> => ipcRenderer.invoke('updates:check'),
     openLatestReleasePage: (): Promise<void> => ipcRenderer.invoke('updates:open-latest-release-page'),
     getPerformanceTraceStatus: (): Promise<PerformanceTraceStatus> => ipcRenderer.invoke('performance:get-status'),

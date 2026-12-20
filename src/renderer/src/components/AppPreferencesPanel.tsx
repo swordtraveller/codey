@@ -1,4 +1,4 @@
-import { Field, Select, Switch } from '@fluentui/react-components'
+import { Field, Radio, RadioGroup, Select, Switch } from '@fluentui/react-components'
 import { useTranslation } from 'react-i18next'
 import type { AppConfig, AppLanguage } from '../../../shared/types'
 
@@ -32,6 +32,11 @@ export function AppPreferencesPanel({
             <option value="en">{t('english')}</option>
             <option value="zh-CN">{t('simplifiedChinese')}</option>
           </Select>
+        </Field>
+        <Field label={t('onlineTranslationEngine')} hint={t('translationHint')}>
+          <RadioGroup value="mymemory">
+            <Radio value="mymemory" label="MyMemory" />
+          </RadioGroup>
         </Field>
       </section>
     )
