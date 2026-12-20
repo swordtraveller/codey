@@ -2,6 +2,8 @@ import { observeConversationReadReceipts } from '../../src/renderer/src/conversa
 import React, { StrictMode, useMemo, useRef, useSyncExternalStore } from 'react'
 import { createRoot } from 'react-dom/client'
 import type { ChatMessage, DevelopmentProgressState } from '../../src/shared/types'
+import { ConversationMessages } from '../../src/renderer/src/components/ConversationMessages'
+import i18n from '../../src/renderer/src/i18n'
 import { ConversationHistory } from '../../src/renderer/src/ConversationHistory'
 import { conversationHistoryRows, conversationLiveRows, mergeConversationRows, type ConversationRenderRow } from '../../src/renderer/src/conversation-render-rows'
 import { ConversationPageLoader } from '../../src/renderer/src/conversation-page-loader'
@@ -270,6 +272,52 @@ async function runTests(): Promise<unknown> {
   await dwell()
   assert(switched.length === 0, 'switching conversations must cancel pending receipts')
   passed.push('read receipts: foreground, long reply end, dwell cancellation, completion during write and disposal')
+
+  const calls: string[] = []
+  const originalConfirm = window.confirm
+  let allow = false
+  window.confirm = () => allow
+  Object.assign(window, { codey: { translateMessage: async (text: string) => {
+    calls.push(text)
+    if (calls.length === 2) return { ok: false, error: 'translationFailed' }
+    return { ok: true, text: '<b>translation</b>' }
+  } } })
+  const sampleMessages: ChatMessage[] = [
+    { ...user('hello'), turn: { startedAt: 1, endedAt: 2, result: 'normal' } },
+    { id: 'answer', role: 'assistant', content: '你好' },
+  ]
+  const scrollRef = React.createRef<HTMLDivElement>()
+  root.render(<div ref={scrollRef} style={{ height: 480, width: 720, overflow: 'auto' }}>
+    <ConversationMessages messages={sampleMessages} projectId="p" conversationId="c" lastUserMessageId="hello" onContinue={() => {}}
+      pagination={{ hasOlder: false, loading: false, loadOlder: async () => {} }} scrollContainerRef={scrollRef} shouldStickToBottom />
+  </div>)
+  await pause()
+  const actions = (role: string) => [...document.querySelectorAll<HTMLButtonElement>('.message.' + role + ' .message-card-header button')]
+  const labels = (role: string) => actions(role).map(button => button.textContent).join('|')
+  assert(labels('user') === ['continue', 'onlineTranslation', 'copyTurn', 'copy'].map(key => i18n.t(key)).join('|'), 'user translation action order')
+  assert(labels('assistant') === [i18n.t('onlineTranslation'), i18n.t('copy')].join('|'), 'assistant translation action order')
+  const translate = async (role: string) => {
+    actions(role)[role === 'user' ? 1 : 0]!.click()
+    await pause()
+  }
+  await translate('user')
+  assert(!calls.length, 'no request before consent')
+  allow = true
+  await translate('user')
+  allow = false
+  const panel = (role: string) => document.querySelector('.message.' + role + ' .message-translation')
+  assert(panel('user')?.textContent === '<b>translation</b>' && !panel('user')?.children.length, 'translation is plain text')
+  assert(document.querySelector('.message.user p')?.textContent === 'hello' && sampleMessages[0]?.content === 'hello', 'original stays unchanged')
+  await translate('user')
+  assert(!panel('user'), 'translation collapses')
+  await translate('user')
+  assert(panel('user') && calls.join() === 'hello', 'reopen without requesting twice')
+  await translate('assistant')
+  assert(panel('assistant')?.textContent === i18n.t('translationFailed'), 'failed request is retryable')
+  await translate('assistant')
+  assert(panel('assistant')?.textContent === '<b>translation</b>' && calls.join() === 'hello,你好,你好', 'only requested message sent')
+  window.confirm = originalConfirm
+  passed.push('online translation: action order, consent, original text, safe rendering, collapse and retry')
 
   root.unmount()
   return { passed, maxMounted }

@@ -3,6 +3,7 @@ import type { MessageNavigationEntry, MessageNavigationTarget } from '../../shar
 import type { CodeReadViewerData } from '../../shared/code-reading'
 import type { PerformanceAnalytics, PerformanceAnalyticsQuery } from '../../shared/analytics'
 import type { BridgeChannelStatus } from '../../shared/bridge'
+import type { TranslationResult } from '../../shared/translation'
 import type { UpdateCheckResult } from '../../shared/update-check'
 import type {
   AgentLimitsConfig,
@@ -58,6 +59,7 @@ declare global {
     readonly codey: {
       getConfig(): Promise<AppConfig>
       getAppVersion(): Promise<string>
+      translateMessage(content: string): Promise<TranslationResult>
       checkForUpdates(): Promise<UpdateCheckResult>
       openLatestReleasePage(): Promise<void>
       getPerformanceTraceStatus(): Promise<PerformanceTraceStatus>

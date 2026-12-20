@@ -60,6 +60,7 @@ import { createDagToolProvider } from './dag-tool'
 import { createTodoToolProvider } from './todo-tool'
 import { createHotLongTermTools } from './hot-long-term'
 import { getAppIconPath } from './app-icon'
+import { translateMessage } from './translation'
 import { checkForUpdates, latestReleasePageUrl } from './update-check'
 import { readConfig, saveConfig, saveSidebarSort } from './config'
 import type { CommandExecutorRuntime, CommandReviewDecision } from './command-executor'
@@ -366,8 +367,8 @@ const toolReturnsNotes: Record<string, string> = {
   context_search: 'JSON array of matching context record metadata.',
   context_read: 'JSON array of {id, role, content, representation, truthRefs, createdAt} records.',
   layered_context_hot_long_term_update: 'JSON {ok, changed, tokens, tokenBudget}; tokens include the Long-term message wrapper and count toward Hot. Errors leave the previous content unchanged and oversize errors include attemptedTokens.',
-  web_search: 'JSON array of {title, url, snippet} results.',
-  web_open: 'The page text content.',
+  web_search: 'JSON {query, source, results, truncated, errors?}. Up to 8 results with source, title, URL and snippet. Errors are reported per source.',
+  web_open: 'JSON {requestedUrl, finalUrl, url, redirected, status, contentType, title, content, links, truncated}. url aliases finalUrl. Each link has text and an absolute URL (url).',
   docker_info: 'JSON with daemon availability, enabled interpreters, local images, mountable folder IDs, reusable environments, and their writable container scratch path.',
   docker_request: 'JSON with environment_id, image, status, mounted folder IDs, working directory, and writable container scratch_path for generated files.',
   docker_stop: 'JSON with environment_id, stopped status and reusable flag; installed tools remain available.',
@@ -1326,6 +1327,8 @@ app.whenReady().then(async () => {
 
   ipcMain.handle('config:get', () => readConfig())
   ipcMain.handle('app:get-version', () => app.getVersion())
+  ipcMain.handle('translation:translate', (_, content: string) =>
+    translateMessage(content, (url, init) => net.fetch(url, init)))
   ipcMain.handle('updates:check', () => checkForUpdates(app.getVersion()))
   ipcMain.handle('updates:open-latest-release-page', () => shell.openExternal(latestReleasePageUrl))
   ipcMain.handle('performance:get-status', () => getPerformanceTraceStatus())

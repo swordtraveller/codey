@@ -85,7 +85,16 @@ function clip(text: string): string {
   return `${text.slice(0, OUTPUT_LIMIT)}\n...[${dropped} characters truncated]`
 }
 
-type RawRunResult = { stdout: string; stderr: string; exitCode: number | null; timedOut: boolean }
+type RawRunResult = {
+  stdout: string
+  stderr: string
+  exitCode: number | null
+  interrupted?: 'timeout' | 'cancelled'
+  incompleteOutput?: boolean
+}
+
+// Descendants can inherit pipe handles and keep 'close' pending after 'exit'.
+const PIPE_DRAIN_MS = 500
 
 function runProcess(
   executable: string,
@@ -94,6 +103,8 @@ function runProcess(
   timeoutSeconds: number,
   signal?: AbortSignal,
 ): Promise<RawRunResult> {
+  // Shell detection may have awaited I/O since the last cancellation check.
+  if (signal?.aborted) return Promise.resolve({ stdout: '', stderr: '', exitCode: null, interrupted: 'cancelled' })
   return new Promise((resolve) => {
     const child = spawn(executable, args, {
       cwd: workspacePath,
@@ -102,15 +113,42 @@ function runProcess(
     })
     let stdout = ''
     let stderr = ''
-    let timedOut = false
-    const timer = setTimeout(() => {
-      timedOut = true
-      child.kill()
-    }, Math.max(commandTimeoutMinSeconds, timeoutSeconds) * 1_000)
-    const onAbort = () => {
-      timedOut = true
-      child.kill()
+    let settled = false
+    let exitCode: number | null | undefined
+    let interrupted: RawRunResult['interrupted']
+    let drainTimer: ReturnType<typeof setTimeout> | undefined
+    const finish = (code: number | null, incompleteOutput = false): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      clearTimeout(drainTimer)
+      signal?.removeEventListener('abort', onAbort)
+      if (incompleteOutput) {
+        child.stdin?.destroy()
+        child.stdout?.destroy()
+        child.stderr?.destroy()
+        if (exitCode === undefined) child.unref()
+      }
+      resolve({ stdout: clip(stdout), stderr: clip(stderr), exitCode: code, interrupted, incompleteOutput })
     }
+    const drain = (): void => {
+      clearTimeout(timer)
+      drainTimer ??= setTimeout(() => finish(exitCode ?? null, true), PIPE_DRAIN_MS)
+    }
+    const interrupt = (reason: 'timeout' | 'cancelled'): void => {
+      if (settled || interrupted) return
+      interrupted = reason
+      if (exitCode !== undefined) return finish(exitCode, true)
+      // Arm the fallback first. Even a successful kill need not close the pipes.
+      drain()
+      try {
+        if (!child.kill()) finish(null, true)
+      } catch {
+        finish(null, true)
+      }
+    }
+    const timer = setTimeout(() => interrupt('timeout'), Math.max(commandTimeoutMinSeconds, timeoutSeconds) * 1_000)
+    const onAbort = () => interrupt('cancelled')
     signal?.addEventListener('abort', onAbort, { once: true })
     child.stdout?.on('data', (chunk: Buffer) => {
       stdout += chunk.toString('utf8')
@@ -119,15 +157,15 @@ function runProcess(
       stderr += chunk.toString('utf8')
     })
     child.once('error', (error) => {
-      clearTimeout(timer)
-      signal?.removeEventListener('abort', onAbort)
-      resolve({ stdout: '', stderr: clip(error.message), exitCode: null, timedOut: false })
+      stderr += error.message
+      finish(null, true)
     })
-    child.once('close', (code) => {
-      clearTimeout(timer)
-      signal?.removeEventListener('abort', onAbort)
-      resolve({ stdout: clip(stdout), stderr: clip(stderr), exitCode: code, timedOut })
+    child.once('exit', (code) => {
+      if (settled) return
+      exitCode = code
+      drain()
     })
+    child.once('close', (code) => finish(code))
   })
 }
 
@@ -420,7 +458,7 @@ export async function executeCommand(options: {
               stdout: clip(result.stdout),
               stderr: clip(result.stderr),
               exitCode: result.code,
-              timedOut: result.timedOut,
+              interrupted: result.timedOut ? 'timeout' : runtime.signal?.aborted ? 'cancelled' : undefined,
             }))
           : await runDocker(effectiveInterpreter, trimmed, options.workspacePath, timeoutSeconds, runtime.signal)
       } else {
@@ -436,16 +474,18 @@ export async function executeCommand(options: {
     }
     const durationMs = Date.now() - startedAt
     audit.push({
-      description: `executed (${effectiveInterpreter}/${effectiveEnvironment}) exit=${result.exitCode ?? 'n/a'} timeout=${timeoutSeconds}s duration=${Math.round(durationMs / 100) / 10}s`,
+      description: `executed (${effectiveInterpreter}/${effectiveEnvironment}) exit=${result.exitCode ?? 'n/a'} timeout=${timeoutSeconds}s duration=${Math.round(durationMs / 100) / 10}s${result.interrupted ? ` ${result.interrupted}` : ''}`,
       simulated: false,
     })
     decide({ at: new Date().toISOString(), command: trimmed, decision: 'executed', timeoutSeconds })
     const sections: string[] = []
     if (result.stdout) sections.push(`=== STDOUT ===\n${result.stdout}`)
     if (result.stderr) sections.push(`=== STDERR ===\n${result.stderr}`)
-    if (result.timedOut) sections.push(`=== EXECUTION TIMEOUT ===\nTerminated after exceeding the declared duration of ${timeoutSeconds} seconds. Declare a longer timeout next time.`)
+    if (result.interrupted === 'timeout') sections.push(`=== EXECUTION TIMEOUT ===\nCommand exceeded the declared duration of ${timeoutSeconds} seconds.`)
+    if (result.interrupted === 'cancelled') sections.push('=== EXECUTION CANCELLED ===\nCommand cancelled by the user.')
+    if (result.incompleteOutput) sections.push(`[Stopped waiting for output. Exit code: ${result.exitCode ?? 'unknown'}. Output may be incomplete.]`)
     return {
-      ok: result.exitCode === 0 && !result.timedOut,
+      ok: result.exitCode === 0 && !result.interrupted,
       output: sections.join('\n\n') || `RC: ${result.exitCode ?? 'n/a'}`,
       audit,
       steps,

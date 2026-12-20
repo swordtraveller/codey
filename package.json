@@ -1,6 +1,6 @@
 {
   "name": "codey",
-  "version": "0.6.8",
+  "version": "0.6.9",
   "description": "A desktop app for conversation, work and coding.",
   "main": "out/main/index.js",
   "license": "Apache-2.0",
@@ -43,6 +43,7 @@
     "katex": "^0.18.4",
     "lit": "^3.3.3",
     "markdown-it": "^15.0.0",
+    "parse5": "7.3.0",
     "react": "19.2.8",
     "react-dom": "19.2.8",
     "react-i18next": "^17.0.11",
