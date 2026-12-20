@@ -16,6 +16,8 @@ With network access enabled, `web_search` uses DuckDuckGo and falls back to Bing
 
 Selected sources receive the same query. The tool returns up to eight distinct URLs with source labels and reports failures separately. Never include private data in a query.
 
+`web_open` returns the requested and final URLs, redirect flag, HTTP status, content type, page title, text, and a list of distinct HTML links with their labels and absolute URLs. A link can be passed to `web_open` in a separate call. Opening a page does not execute scripts or fetch linked pages or assets. The `truncated` flag indicates when the response or extracted fields were shortened to fit tool limits.
+
 <img src="docs/assets/codey_conversation_image_input_screenshot.png" style="width: 60dvw; height: auto;" />
 
 <small>The uploaded image in the demo above is sourced from: <a target="_blank" href="https://commons.wikimedia.org/wiki/File:Starry_Night_Over_the_Rhone.jpg">commons.wikimedia.org/wiki/File:Starry_Night_Over_the_Rhone.jpg</a>. Per the statement on the linked page, this image is in the public‑domain and is used in this project for demonstration purposes.</small>

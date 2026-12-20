@@ -47,6 +47,9 @@ importers:
       markdown-it:
         specifier: ^15.0.0
         version: 15.0.0
+      parse5:
+        specifier: 7.3.0
+        version: 7.3.0
       react:
         specifier: 19.2.8
         version: 19.2.8

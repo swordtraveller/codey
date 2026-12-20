@@ -45,7 +45,7 @@ export type PythonSymbolsResult = {
 }
 
 const defaultTimeoutMs = 120_000
-const maxOutputSize = 20_000
+export const maxOutputSize = 20_000
 // A process can exit while a descendant still owns its stdout/stderr pipe.
 // `exit` is the lifecycle boundary; `close` is only given a short chance to drain.
 export const processPipeDrainGraceMs = 250

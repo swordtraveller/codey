@@ -1,7 +1,8 @@
-import { truncateOutput } from './sandbox'
+import { parse, type DefaultTreeAdapterTypes as Html } from 'parse5'
+import { maxOutputSize } from './sandbox'
 
 const webRequestTimeoutMs = 15_000
-const maxWebContentSize = 50_000
+const maxLinkOutputSize = 6_000
 const maxWebResponseBytes = 1_000_000
 
 export function validateWebUrl(input: string): URL {
@@ -56,7 +57,7 @@ export function cleanHtml(value: string): string {
     .trim()
 }
 
-export async function fetchWebResponse(input: string, signal?: AbortSignal): Promise<{ response: Response; url: string }> {
+export async function fetchWebResponse(input: string, signal?: AbortSignal): Promise<{ response: Response; url: string; redirected: boolean }> {
   let url = validateWebUrl(input)
   for (let redirect = 0; redirect <= 3; redirect += 1) {
     signal?.throwIfAborted()
@@ -77,7 +78,7 @@ export async function fetchWebResponse(input: string, signal?: AbortSignal): Pro
         url = validateWebUrl(new URL(location, url).toString())
         continue
       }
-      return { response, url: url.toString() }
+      return { response, url: url.toString(), redirected: redirect > 0 }
     } catch (error) {
       signal?.throwIfAborted()
       if (controller.signal.aborted) throw new Error('Web request timed out after 15 seconds')
@@ -128,21 +129,136 @@ export async function readWebText(response: Response, signal?: AbortSignal): Pro
   }
 }
 
-export async function webOpen(input: string, signal?: AbortSignal): Promise<unknown> {
-  const { response, url } = await fetchWebResponse(input, signal)
+type PageLink = { text: string; url: string }
+const excludedTags = new Set(['script', 'style', 'noscript', 'svg', 'template'])
+const blockTags = new Set(['br', 'div', 'p', 'li', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'section', 'article', 'tr', 'pre', 'blockquote'])
+
+function attribute(element: Html.Element, name: string) {
+  return element.attrs.find(attr => attr.name === name)?.value
+}
+
+// Walk iteratively so deeply nested pages cannot overflow the call stack.
+function* pageNodes(root: Html.ParentNode) {
+  const stack = root.childNodes.slice().reverse()
+  while (stack.length) {
+    const node = stack.pop()!
+    if ('tagName' in node) {
+      if (excludedTags.has(node.tagName)) continue
+      for (let i = node.childNodes.length - 1; i >= 0; i--) stack.push(node.childNodes[i])
+      yield node
+    } else if ('value' in node) {
+      yield node
+    }
+  }
+}
+
+function label(element: Html.Element) {
+  const parts: string[] = []
+  for (const node of pageNodes(element)) {
+    if ('value' in node) parts.push(node.value)
+    else if (node.tagName === 'img') parts.push(attribute(node, 'alt') ?? '')
+    else if (node.tagName === 'br') parts.push(' ')
+  }
+  return parts.join('').replace(/\s+/g, ' ').trim() || attribute(element, 'aria-label')?.trim() || attribute(element, 'title')?.trim() || ''
+}
+
+function extractPage(raw: string, finalUrl: string) {
+  let title = ''
+  let base: string | undefined
+  const anchors: Html.Element[] = []
+  const text: string[] = []
+  for (const node of pageNodes(parse(raw))) {
+    if ('value' in node) {
+      if (node.parentNode?.nodeName !== 'title') text.push(node.value)
+      continue
+    }
+    if (node.tagName === 'title' && !title) title = label(node)
+    if (node.tagName === 'base') base ??= attribute(node, 'href')
+    if (node.tagName === 'a') anchors.push(node)
+    if (blockTags.has(node.tagName)) text.push('\n')
+  }
+
+  let baseUrl = finalUrl
+  if (base) {
+    try { baseUrl = new URL(base, finalUrl).href } catch { /* Invalid base: use the document URL. */ }
+  }
+  const links: PageLink[] = []
+  const documentUrl = finalUrl.split('#', 1)[0]
+  const seen = new Set<string>()
+  let truncated = title.length > 512
+  let remaining = maxLinkOutputSize
+  for (const anchor of anchors) {
+    const href = attribute(anchor, 'href')?.trim()
+    if (!href) continue
+    let url: string
+    try {
+      url = validateWebUrl(new URL(href, baseUrl).href).href
+    } catch { continue }
+    if (url.split('#', 1)[0] === documentUrl || seen.has(url)) continue
+    if (url.length > 2_000) {
+      truncated = true
+      continue
+    }
+    const name = label(anchor)
+    const link = { text: name.slice(0, 240), url }
+    const size = JSON.stringify(link).length + 1
+    if (size > remaining) {
+      truncated = true
+      break
+    }
+    if (name.length > link.text.length) truncated = true
+    remaining -= size
+    seen.add(url)
+    links.push(link)
+  }
+  const content = text.join(' ')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/ ?\n ?/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+  return { title: title.slice(0, 512), content, links, truncated }
+}
+
+// Account for JSON escaping before stringifyResult applies its all-or-nothing limit.
+function fitContent(text: string, budget: number) {
+  if (text.length <= budget && JSON.stringify(text).length - 2 <= budget) return text
+  let low = 0
+  let high = Math.min(text.length, budget)
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2)
+    if (JSON.stringify(text.slice(0, mid)).length - 2 <= budget) low = mid
+    else high = mid - 1
+  }
+  return text.slice(0, low).replace(/[\uD800-\uDBFF]$/, '')
+}
+
+export async function webOpen(input: string, signal?: AbortSignal) {
+  const { response, url, redirected } = await fetchWebResponse(input, signal)
   if (!response.ok) throw new Error('Web request failed with HTTP ' + response.status)
   const contentType = response.headers.get('content-type')?.toLowerCase() ?? ''
   if (!contentType.startsWith('text/') && !contentType.includes('json') && !contentType.includes('xml')) {
     throw new Error('Only text, HTML, JSON, or XML web content is supported')
   }
   const contentLength = Number(response.headers.get('content-length') ?? 0)
-  if (contentLength > 1_000_000) throw new Error('Web response is too large')
+  if (contentLength > maxWebResponseBytes) throw new Error('Web response is too large')
   const { text: raw, truncated: responseTruncated } = await readWebText(response, signal)
-  const content = truncateOutput(contentType.includes('html') ? cleanHtml(raw) : raw, maxWebContentSize)
-  return {
+  const page = contentType.includes('html') ? extractPage(raw, url) : { title: '', content: raw, links: [], truncated: false }
+  const result = {
+    requestedUrl: input,
+    finalUrl: url,
     url,
+    redirected,
+    status: response.status,
     contentType,
-    content: '[UNTRUSTED WEB CONTENT]\n' + content,
-    truncated: responseTruncated || content.endsWith('[output truncated]'),
+    title: page.title,
+    links: page.links,
+    content: '[UNTRUSTED WEB CONTENT]\n',
+    truncated: responseTruncated || page.truncated,
   }
+  const budget = maxOutputSize - JSON.stringify(result).length
+  if (budget < 0) throw new Error('Web page metadata exceeds the tool output limit')
+  const content = fitContent(page.content, budget)
+  result.content += content
+  result.truncated ||= content.length < page.content.length
+  return result
 }
