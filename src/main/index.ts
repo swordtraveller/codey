@@ -55,6 +55,7 @@ import {
   createDevelopmentProgressState,
 } from '../shared/development-progress'
 import { buildAgentContext, develop, createAgentSystemMessage } from './agent'
+import { turnOutcome, turnTokenUsage } from '../shared/conversation-turn'
 import { TaskRunJournal } from './task-run-journal'
 import { createDagToolProvider } from './dag-tool'
 import { createTodoToolProvider } from './todo-tool'
@@ -974,8 +975,8 @@ async function developProject(
       runId, taskId, continuedFromRunId,
       startedAt,
       endedAt: Date.now(),
-      result: result.stopped ? 'stopped' : result.error ? (/timed out|timeout/i.test(result.error) ? 'timeout' : 'other') : 'normal',
-      error: result.stopped ? undefined : result.error,
+      ...turnOutcome(result.stopped, result.error),
+      tokenUsage: turnTokenUsage(journal.all(), runId),
     }
     const finalSnapshot = {
       version: 1 as const, runId, userMessageId, updatedAt: turn.endedAt!, revision: 0,
@@ -1018,7 +1019,7 @@ async function developProject(
   } catch (error) {
     // A notification failure after persistence must not rewrite a completed run.
     if (!runFinished) {
-      const message = error instanceof Error ? error.message : 'Development failed'
+      const message = error instanceof Error && error.message ? error.message : 'Development failed'
       if (runStarted) {
         await journal.append(runId, { type: 'run-finished', status: signal?.aborted ? 'stopped' : 'failed', error: message })
           .catch((journalError) => log.error('task-run.finish.write-failed', journalError))
@@ -1027,7 +1028,8 @@ async function developProject(
         await checkpoint.close().catch((checkpointError) => log.error('conversation.checkpoint.failed', checkpointError))
         project = await finishConversationRun(projectId, conversationId, checkpoint.current(), {
           runId, taskId, continuedFromRunId, startedAt, endedAt: Date.now(),
-          result: signal?.aborted ? 'stopped' : 'other', error: message,
+          ...turnOutcome(signal?.aborted, message),
+          tokenUsage: turnTokenUsage(journal.all(), runId),
         }, true)
         onProjectUpdated?.(project)
       } catch (persistError) {

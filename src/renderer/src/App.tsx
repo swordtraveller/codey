@@ -1,5 +1,6 @@
 import { modelReadinessIssue } from '../../shared/model-readiness'
 import type { MessageNavigationTarget } from '../../shared/message-navigation'
+import { turnOutcome } from '../../shared/conversation-turn'
 import { conversationReadState } from '../../shared/conversation-read-state'
 import {
   Button,
@@ -1303,14 +1304,7 @@ export function App(): React.JSX.Element {
           if (updatedUserMessage?.id) updateTurnUserMessage(conversationKey, updatedUserMessage.id)
           replaceProject(result.project)
         }
-        finishTurn(conversationKey, {
-          result: result.stopped
-            ? 'stopped'
-            : result.error
-              ? /timed out/i.test(result.error) ? 'timeout' : 'other'
-              : 'normal',
-          error: result.stopped ? undefined : result.error,
-        })
+        finishTurn(conversationKey, turnOutcome(result.stopped, result.error))
         if (result.error && conversationKey === activeConversationKeyRef.current) {
           const files = result.writtenFiles.length
             ? t('filesWritten', { count: result.writtenFiles.length })

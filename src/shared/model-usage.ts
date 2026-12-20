@@ -17,6 +17,12 @@ export function isModelUsage(value: unknown): value is ModelUsage {
     && fields.every((field) => data[field] === undefined || counter(data[field]))
 }
 
+/** Cached and reasoning tokens are already included in their parent counters. */
+export function modelUsageTotal(usage: ModelUsage): number | undefined {
+  return usage.totalTokens ?? (usage.inputTokens !== undefined && usage.outputTokens !== undefined
+    ? usage.inputTokens + usage.outputTokens : undefined)
+}
+
 /** Only the Chat Completions contract used by Codey's request transport is normalized here. */
 export function parseModelUsage(value: unknown): ModelUsage | undefined {
   const data = object(value)

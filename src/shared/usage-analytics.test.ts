@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { isModelUsage, parseModelUsage } from './model-usage'
+import { turnTokenUsage } from './conversation-turn'
 import { aggregateUsageEvents } from './usage-analytics'
 import { isTaskRunEvent, type TaskRunEvent } from './task-run'
 
@@ -13,6 +14,21 @@ function call(patch: Partial<Call> = {}): Call {
     model: 'shared', modelName: 'shared', modelId: 'link1', modelLabel: 'Model A',
     usage: { source: 'provider', inputTokens: 100, outputTokens: 20, cachedInputTokens: 40, reasoningOutputTokens: 5 }, ...patch }
 }
+describe('turn token usage', () => {
+  it('counts each attempt once, including failures, without counting another run or nested details', () => {
+    const failed = call({ phase: 'failed', usage: { source: 'provider', inputTokens: 2, outputTokens: 3, totalTokens: 8 } })
+    const events = [call({ runId: 'earlier' }), call({ phase: 'started', callId: failed.callId }), failed, failed, call()]
+    expect(turnTokenUsage(events, 'run')).toEqual({ totalTokens: 128, partial: false })
+  })
+  it('distinguishes missing totals, partial reporting, and genuine zero', () => {
+    const missing = call({ usage: { source: 'provider', inputTokens: 42 } })
+    expect(turnTokenUsage([], 'run')).toBeUndefined()
+    expect(turnTokenUsage([missing, call({ usage: undefined })], 'run')).toBeUndefined()
+    expect(turnTokenUsage([call(), missing], 'run')).toEqual({ totalTokens: 120, partial: true })
+    expect(turnTokenUsage([call({ usage: { source: 'provider', totalTokens: 0 } })], 'run')).toEqual({ totalTokens: 0, partial: false })
+  })
+})
+
 describe('provider token usage', () => {
   it('normalizes reported counters without inventing missing fields or adding subsets', () => {
     expect(parseModelUsage({ prompt_tokens: 100, completion_tokens: 20, total_tokens: 125,

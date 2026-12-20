@@ -12,6 +12,7 @@ import type {
 import { getDevelopmentProgress, subscribeDevelopmentProgress } from '../development-progress-store'
 import { ConversationHistory } from '../ConversationHistory'
 import { conversationHistoryRows, conversationLiveRows, mergeConversationRows, type ConversationRenderRow } from '../conversation-render-rows'
+import { formatTurnStatus } from '../turn-status'
 import type { ConversationTurn } from '../hooks/useConversationRuntime'
 import { CodeReadMarkdown } from './CodeReadMarkdown'
 import { LazyDetails } from './LazyDetails'
@@ -68,7 +69,7 @@ function formatMessageTime(createdAt: string | undefined): string {
  *  (timestamp + role), payload verbatim — no markdown nesting conflicts. */
 function formatTurnForCopy(
   userMessage: ChatMessage,
-  turn: ConversationTurn,
+  turn: ConversationTurnRecord,
   messages: ChatMessage[],
   t: (key: string, options?: Record<string, unknown>) => string,
 ): string {
@@ -81,20 +82,12 @@ function formatTurnForCopy(
       turnMessages.push(message)
     }
   }
-  const durationLabel = t('duration', {
-    hours: Math.floor(Math.max(0, (turn.endedAt ?? turn.startedAt) - turn.startedAt) / 3_600_000),
-    minutes: Math.floor(Math.max(0, (turn.endedAt ?? turn.startedAt) - turn.startedAt) / 60_000) % 60,
-  })
-  const resultLabel = turn.result === 'stopped'
-    ? t('stopped')
-    : turn.result === 'normal'
-      ? t('normal')
-      : turn.result === 'timeout'
-        ? t('timeout')
-        : t('otherError', { error: turn.error ?? 'Unknown' })
+  const { duration, result, exactUsage, errorDetails } = formatTurnStatus(turn, t)
   const lines: string[] = [
-    `# turn.duration: ${durationLabel}`,
-    `# turn.result: ${resultLabel}`,
+    `# turn.tokens: ${exactUsage}`,
+    `# turn.duration: ${duration}`,
+    `# turn.result: ${result}`,
+    ...(errorDetails ? [`# turn.error: ${errorDetails}`] : []),
     '',
     `# ${formatMessageTime(userMessage.createdAt)} [user]`,
     userMessage.content || '',
@@ -155,29 +148,21 @@ function ConversationStopwatch({ turn }: { turn: ConversationTurnRecord }): Reac
     return () => window.clearInterval(timer)
   }, [turn.result])
 
-  const totalMinutes = Math.floor(Math.max(0, (turn.endedAt ?? now) - turn.startedAt) / 60000)
-  const duration = t('duration', {
-    hours: Math.floor(totalMinutes / 60),
-    minutes: totalMinutes % 60,
-  })
-  const result = turn.result === 'processing'
-    ? ''
-    : turn.result === 'stopped'
-      ? t('stopped')
-      : turn.result === 'normal'
-        ? t('normal')
-        : turn.result === 'timeout'
-          ? t('timeout')
-          : t('otherError', { error: turn.error ?? 'Unknown' })
+  if (turn.result === 'processing') {
+    const totalMinutes = Math.floor(Math.max(0, now - turn.startedAt) / 60000)
+    const duration = t('duration', { hours: Math.floor(totalMinutes / 60), minutes: totalMinutes % 60 })
+    return <p className="turn-stopwatch">{t('processing', { duration })}</p>
+  }
 
-  return (
-    <p className="turn-stopwatch">
-      {turn.result === 'processing'
-        ? t('processing', { duration })
-        : t('completed', { duration, result })}
-    </p>
-  )
+  const { summary, exactUsage, errorDetails } = formatTurnStatus(turn, t)
+  const label = <span title={exactUsage}>{summary}</span>
+  return errorDetails ? (
+    <LazyDetails className="turn-stopwatch" stateKey="turn-error" summary={label}>
+      {() => <pre>{errorDetails}</pre>}
+    </LazyDetails>
+  ) : <p className="turn-stopwatch">{label}</p>
 }
+
 function CompressionMessage({ compression }: { compression: ContextCompressionNotice }): React.JSX.Element {
   const { t } = useTranslation()
 
@@ -510,7 +495,7 @@ const ConversationMessage = memo(function ConversationMessage({
                   size="small"
                   aria-label={t('copyTurn')}
                   title={t('copyTurn')}
-                  onClick={() => copyText(formatTurnForCopy(message, messageTurn as ConversationTurn, messages, t))}
+                  onClick={() => copyText(formatTurnForCopy(message, messageTurn, messages, t))}
                 >
                   {t('copyTurn')}
                 </Button>

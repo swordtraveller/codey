@@ -4,16 +4,21 @@ const tokenUnits = ['K', 'M', 'B', 'T']
 export function formatDailyTokenTotal(value: number | null): string {
   if (value === null) return '—'
   const exact = value.toLocaleString()
-  if (value < 1_000) return exact
+  return value < 1_000 ? exact : `${exact}≈${formatCompactTokens(value)}`
+}
+
+export function formatCompactTokens(value: number, rounding: 'nearest' | 'down' = 'nearest'): string {
+  if (value < 1_000) return String(value)
 
   // Round in hundredths of a unit before deciding whether to promote it. T is the ceiling.
+  const round = rounding === 'down' ? Math.floor : Math.round
   let unit = 0
   let hundredth = 10
-  while (unit < tokenUnits.length - 1 && Math.round(value / hundredth) >= 100_000) {
+  while (unit < tokenUnits.length - 1 && round(value / hundredth) >= 100_000) {
     unit += 1
     hundredth *= 1_000
   }
-  return `${exact}≈${Math.round(value / hundredth) / 100}${tokenUnits[unit]}`
+  return `${round(value / hundredth) / 100}${tokenUnits[unit]}`
 }
 
 export function localDateKey(date: Date): string {

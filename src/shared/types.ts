@@ -681,6 +681,7 @@ export type ConversationTurnRecord = {
   runId?: string
   taskId?: string
   continuedFromRunId?: string
+  tokenUsage?: { totalTokens: number; partial: boolean }
   startedAt: number
   endedAt?: number
   result: ConversationTurnResult

@@ -1,5 +1,5 @@
 import type { PerformanceDimension } from './analytics'
-import { isModelUsage, type ModelUsage } from './model-usage'
+import { isModelUsage, modelUsageTotal, type ModelUsage } from './model-usage'
 import type { TaskRunEvent } from './task-run'
 import { calendarRange, parseLocalDate, localDateKey as dayKey } from './usage-calendar'
 
@@ -37,8 +37,7 @@ function add(totals: UsageTotals, usage?: ModelUsage): void {
   const complete = usage.inputTokens !== undefined && usage.outputTokens !== undefined
   if (complete) totals.completeCalls += 1
   else totals.partialCalls += 1
-  // Cache/reasoning details are already included in their parent counters.
-  const values = { ...usage, totalTokens: usage.totalTokens ?? (complete ? usage.inputTokens! + usage.outputTokens! : undefined) }
+  const values = { ...usage, totalTokens: modelUsageTotal(usage) }
   for (const field of tokenFields) if (values[field] !== undefined) totals[field] = (totals[field] ?? 0) + values[field]!
 }
 

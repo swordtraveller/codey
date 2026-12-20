@@ -935,7 +935,19 @@ h1 {
   font-weight: 600;
 }
 
+.turn-stopwatch summary {
+  cursor: pointer;
+}
+
+.turn-stopwatch pre {
+  margin: 4px 0 0;
+  white-space: pre-wrap;
+  max-height: 12em;
+  overflow: auto;
+}
+
 .turn-stopwatch {
+  overflow-wrap: anywhere;
   min-height: 18px;
   margin: var(--message-gap) 0 0;
   color: #666;

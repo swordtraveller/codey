@@ -73,6 +73,18 @@ describe('interrupted run persistence and recovery', () => {
     expect(conversation.agentMessages[0].content).toBe('Make the change')
   })
 
+  it('recovers known usage without treating an in-flight call as free', async () => {
+    const { projectId, conversationId } = await seed()
+    const journal = await TaskRunJournal.open(taskRunJournalPath(projectId, conversationId))
+    await journal.append('run', { type: 'run-started', userMessageId: 'user', taskId: 'run' })
+    await journal.append('run', { type: 'model-call', callId: 'a', model: 'm', requestIndex: 1, phase: 'finished',
+      usage: { source: 'provider', totalTokens: 1250 } })
+    await journal.append('run', { type: 'model-call', callId: 'b', model: 'm', requestIndex: 2, phase: 'started' })
+    await reload()
+    const conversation = (await getProject(projectId, conversationId)).conversations[0]
+    expect(conversation.messages[0].turn?.tokenUsage).toEqual({ totalTokens: 1250, partial: true })
+  })
+
   it('does not replay a leftover checkpoint after atomically finishing a turn', async () => {
     const { projectId, conversationId, path } = await seed()
     const checkpoint = new RunCheckpoint(path, 'run', 'user', vi.fn())
