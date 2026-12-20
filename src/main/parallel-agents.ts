@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto'
+import { parallelAgentsProgress } from './parallel-agents-progress'
+import { parseParallelAgentsView } from '../shared/parallel-agents-view'
 import { createAgentRuntime, type AgentScope } from '../core/runtime/agent-runtime'
 import type { RunEventPayload } from '../shared/task-run'
 import type { AgentLimitsConfig, ContextManagementConfig, Project, RuntimeModelConfig } from '../shared/types'
@@ -133,6 +135,7 @@ export function createProjectAgentRuntime(run: ProjectRun) {
     let report: string | undefined
     let error: string | undefined
     try {
+      parallelAgentsProgress.update(run.runId, toolCallId, index, { agentId, state: 'running' })
       await onEvent({ ...event, state: 'running' })
       child.signal.throwIfAborted()
       const id = randomUUID()
@@ -155,6 +158,9 @@ export function createProjectAgentRuntime(run: ProjectRun) {
     const { state } = child.snapshot()
     const preview = report ? page(report, 0, previewSize) : undefined
     const failure = state === 'completed' ? undefined : truncateOutput(state === 'failed' ? error || state : state, 500)
+    parallelAgentsProgress.update(run.runId, toolCallId, index, {
+      agentId, state, report: preview?.report, truncated: preview?.truncated ?? false, error: failure,
+    })
     // Persist before publishing the handle. Only a short preview enters parent history.
     await onEvent({ ...event, state, report, previewTruncated: preview?.truncated, error: failure })
     if (report && preview?.truncated) reports.set(agentId, report)
@@ -164,27 +170,33 @@ export function createProjectAgentRuntime(run: ProjectRun) {
   async function execute(call: ToolCall, lastUsedModelId?: string): Promise<string> {
     if (call.function.name === reportReader.function.name) return read(call)
     if (call.function.name !== toolName) throw new Error('Unknown agent tool')
-    const tasks = parseTasks(call)
-    kernel.root.signal.throwIfAborted()
-    const { requests, children } = kernel.remaining()
-    const available = active ? 0 : capacity(requests, children)
-    if (tasks.length > available) throw new Error(`Only ${available} child agents available; use direct tools or summarize`)
-    const perChild = Math.min(maxChildRequests, Math.floor((requests - 1) / tasks.length))
-    active = true
+    const snapshot = parseParallelAgentsView({ id: call.id, parameters: call.function.arguments })
+    if (snapshot) parallelAgentsProgress.track(run.runId, snapshot)
     try {
-      // Drain all children (including terminal journal writes) before closing the parent tool.
-      const settled = await Promise.allSettled(tasks.map(async (task, index) => {
-        const child = kernel.spawn(parentAgentId, { tools: readTools, timeoutMs: childTimeoutMs })
-        return runChild(child, task, index, call.id, perChild, lastUsedModelId)
-      }))
+      const tasks = parseTasks(call)
       kernel.root.signal.throwIfAborted()
-      const results = settled.map(item => {
-        if (item.status === 'rejected') throw item.reason
-        return item.value
-      })
-      return JSON.stringify({ success: results.every(item => item.state === 'completed'), results })
+      const { requests, children } = kernel.remaining()
+      const available = active ? 0 : capacity(requests, children)
+      if (tasks.length > available) throw new Error(`Only ${available} child agents available; use direct tools or summarize`)
+      const perChild = Math.min(maxChildRequests, Math.floor((requests - 1) / tasks.length))
+      active = true
+      try {
+        // Drain all children (including terminal journal writes) before closing the parent tool.
+        const settled = await Promise.allSettled(tasks.map(async (task, index) => {
+          const child = kernel.spawn(parentAgentId, { tools: readTools, timeoutMs: childTimeoutMs })
+          return runChild(child, task, index, call.id, perChild, lastUsedModelId)
+        }))
+        kernel.root.signal.throwIfAborted()
+        const results = settled.map(item => {
+          if (item.status === 'rejected') throw item.reason
+          return item.value
+        })
+        return JSON.stringify({ success: results.every(item => item.state === 'completed'), results })
+      } finally {
+        active = false
+      }
     } finally {
-      active = false
+      parallelAgentsProgress.finish(run.runId, call.id, kernel.root.signal.aborted ? 'parent_terminated' : 'failed')
     }
   }
 

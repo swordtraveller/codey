@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto'
+import { parallelAgentsProgress } from '../src/main/parallel-agents-progress'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -59,9 +61,10 @@ function setup(modelRequestsPerRound = 12, tokensPerRound?: number) {
     folders: [{ id: 'folder', path }], pythonEnvironmentFolderId: null, conversations: [],
   }
   const limits = { modelRequestsPerRound, toolCallsPerRequest: 8, tokensPerRound }
+  const runId = randomUUID()
   const controller = new AbortController()
   const { kernel, parallelAgents } = createProjectAgentRuntime({
-    project, conversationId: 'conversation', taskId: 'task', runId: 'run', model, limits, contextConfig,
+    project, conversationId: 'conversation', taskId: 'task', runId, model, limits, contextConfig,
     signal: controller.signal, onEvent: async payload => { await journal.append('run', payload) },
   })
   const execute = vi.fn(async () => undefined)
@@ -71,7 +74,7 @@ function setup(modelRequestsPerRound = 12, tokensPerRound?: number) {
       mcpProvider: { tools: [], instructions: 'private-instructions', execute },
       onRunEvent: async payload => { await journal.append('run', { ...payload, agentId: kernel.root.agentId }) },
     })
-  return { kernel, parallelAgents, controller, run, execute, project }
+  return { kernel, parallelAgents, controller, run, execute, project, runId }
 }
 
 describe('Parallel read-only agents', () => {
@@ -195,7 +198,7 @@ describe('Parallel read-only agents', () => {
   })
 
   it('overlaps real child loops, isolates histories and returns ordered reports with one parent request reserved', async () => {
-    const { kernel, run, execute } = setup(6)
+    const { kernel, run, execute, runId } = setup(6)
     const requests: RequestBody[] = []
     const waiting = new Map<string, (response: Response) => void>()
     vi.stubGlobal('fetch', vi.fn(async (_url, init) => {
@@ -210,15 +213,19 @@ describe('Parallel read-only agents', () => {
     const pending = run()
     // Neither child can finish until both are in flight. Complete them in reverse order.
     await vi.waitFor(() => expect(waiting.size).toBe(2), { timeout: 15_000 })
+    const snapshot = parallelAgentsProgress.get(runId, 'call-0')!
+    expect(snapshot).toMatchObject({ finished: false, agents: [{ state: 'running' }, { state: 'running' }] })
     const read = () => reply({ tool_calls: [call('file_read', { folder_id: 'folder', path: 'example.ts' })] })
     waiting.get('second')!(read())
     await vi.waitFor(() => expect(kernel.snapshots()[2].state).toBe('completed'), { timeout: 5_000 })
+    expect(snapshot).toMatchObject({ finished: false, agents: [{ state: 'running' }, { state: 'completed', report: 'report-second' }] })
     waiting.get('first')!(read())
     const result = await pending
     expect(result.error).toBeUndefined()
     expect(result.agentMessages.map(m => m.role)).toEqual(['user', 'assistant', 'tool', 'assistant'])
     const output = JSON.parse(result.agentMessages[2].content!)
     expect(output.success).toBe(true)
+    expect(snapshot).toMatchObject({ finished: true, agents: [{ state: 'completed', report: 'report-first' }, { state: 'completed', report: 'report-second' }] })
     expect(output.results.map((r: { report: string }) => r.report)).toEqual(['report-first', 'report-second'])
     expect(result.agentMessages.at(-1)?.content).toBe('combined')
     expect(JSON.stringify(result.agentMessages)).not.toContain('const example')

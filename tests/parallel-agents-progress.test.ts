@@ -1,0 +1,51 @@
+import { expect, it } from 'vitest'
+import { ParallelAgentsProgressStore } from '../src/main/parallel-agents-progress'
+import { parseParallelAgentsView } from '../src/shared/parallel-agents-view'
+
+const pending = (id = 'call') => parseParallelAgentsView({ id, parameters: JSON.stringify({ tasks: ['Runtime', 'UI'] }) })!
+
+it('updates a stable snapshot through partial results and termination without losing reports', () => {
+  const store = new ParallelAgentsProgressStore()
+  const snapshot = store.track('run', pending())
+  expect(store.track('run', pending())).toBe(snapshot)
+  store.update('run', 'call', 0, { agentId: 'a', state: 'running' })
+  store.update('run', 'call', 1, { agentId: 'b', state: 'running' })
+  store.update('run', 'call', 0, { state: 'completed', report: 'Preview', truncated: true })
+  expect(snapshot).toMatchObject({ revision: 3, finished: false, agents: [{ state: 'completed', report: 'Preview' }, { state: 'running' }] })
+  store.finish('run', 'call', 'parent_terminated')
+  expect(snapshot).toMatchObject({ revision: 4, finished: true, agents: [{ state: 'completed', report: 'Preview', truncated: true }, { state: 'parent_terminated' }] })
+  store.update('run', 'call', 1, { state: 'completed' })
+  store.finish('run', 'call', 'failed')
+  expect(snapshot.revision).toBe(4)
+})
+
+it('isolates reused provider call IDs across runs and never replaces historical results', () => {
+  const store = new ParallelAgentsProgressStore()
+  const first = store.track('run-1', pending())
+  const second = store.track('run-2', pending())
+  store.update('run-1', 'call', 0, { state: 'failed', error: 'First run only' })
+  expect(second.agents[0].state).toBe('pending')
+  expect(first.agents[0].error).toBe('First run only')
+  const historical = { ...pending(), finished: true, revision: 1 }
+  expect(store.track('run-1', historical)).toBe(historical)
+  store.update('run-2', 'call', 0, { state: 'completed' })
+  store.update('run-2', 'call', 1, { state: 'timeout' })
+  expect(second.finished).toBe(true)
+})
+
+it('bounds completed retention while keeping active batches and open-window references', () => {
+  const store = new ParallelAgentsProgressStore()
+  const active = store.track('run', pending('active'))
+  const old = store.track('run', pending('old'))
+  store.finish('run', 'old', 'cancelled')
+  for (let i = 0; i < 40; i++) {
+    store.track('run', pending(String(i)))
+    store.finish('run', String(i), 'failed')
+  }
+  expect(store.get('run', 'old')).toBeUndefined()
+  expect(store.get('run', '7')).toBeUndefined()
+  expect(store.get('run', '8')).toBeDefined()
+  expect(store.get('run', 'active')).toBe(active)
+  expect(old.finished).toBe(true)
+  expect(old.agents.every(agent => agent.state === 'cancelled')).toBe(true)
+})

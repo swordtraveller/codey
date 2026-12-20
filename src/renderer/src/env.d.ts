@@ -1,6 +1,7 @@
 import type { UsageAnalytics, UsageAnalyticsQuery } from '../../shared/usage-analytics'
 import type { MessageNavigationEntry, MessageNavigationTarget } from '../../shared/message-navigation'
 import type { CodeReadViewerData } from '../../shared/code-reading'
+import type { ParallelAgentsViewData, ParallelAgentsViewInput } from '../../shared/parallel-agents-view'
 import type { PerformanceAnalytics, PerformanceAnalyticsQuery } from '../../shared/analytics'
 import type { BridgeChannelStatus } from '../../shared/bridge'
 import type { TranslationResult } from '../../shared/translation'
@@ -86,6 +87,8 @@ declare global {
       onMessageNavigation(listener: (target: MessageNavigationTarget) => void): () => void
       openCodeRead(projectId: string, conversationId: string, messageId: string, sourceLink: string): Promise<void>
       getCodeReadData(): Promise<CodeReadViewerData>
+      openParallelAgents(input: ParallelAgentsViewInput): Promise<void>
+      getParallelAgentsData(revision?: number): Promise<ParallelAgentsViewData | null>
       getProjects(): Promise<Project[]>
       getConversationMessages(projectId: string, conversationId: string, before?: string | null): Promise<ConversationMessagePage>
       listSkills(): Promise<InstalledSkill[]>

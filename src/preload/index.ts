@@ -1,6 +1,7 @@
 import type { UsageAnalytics, UsageAnalyticsQuery } from '../shared/usage-analytics'
 import type { MessageNavigationEntry, MessageNavigationTarget } from '../shared/message-navigation'
 import type { CodeReadViewerData } from '../shared/code-reading'
+import type { ParallelAgentsViewData, ParallelAgentsViewInput } from '../shared/parallel-agents-view'
 import type { PerformanceAnalytics, PerformanceAnalyticsQuery } from '../shared/analytics'
 import { contextBridge, ipcRenderer } from 'electron'
 import type {
@@ -88,6 +89,8 @@ contextBridge.exposeInMainWorld(
     },
     openCodeRead: (projectId: string, conversationId: string, messageId: string, sourceLink: string): Promise<void> => ipcRenderer.invoke('code-reading:open', { projectId, conversationId, messageId, sourceLink }),
     getCodeReadData: (): Promise<CodeReadViewerData> => ipcRenderer.invoke('code-reading:data'),
+    openParallelAgents: (input: ParallelAgentsViewInput): Promise<void> => ipcRenderer.invoke('parallel-agents:open', input),
+    getParallelAgentsData: (revision?: number): Promise<ParallelAgentsViewData | null> => ipcRenderer.invoke('parallel-agents:data', revision),
     getProjects: () => ipcRenderer.invoke('projects:get'),
     getConversationMessages: (projectId: string, conversationId: string, before: string | null = null) => ipcRenderer.invoke('conversations:messages', projectId, conversationId, before),
     listSkills: (): Promise<InstalledSkill[]> => ipcRenderer.invoke('skills:list'),

@@ -10,6 +10,7 @@ import { randomUUID } from 'node:crypto'
 import { access, appendFile } from 'node:fs/promises'
 import { registerMessageNavigation } from './message-navigation-window'
 import { registerCodeReadingWindow } from './code-reading-window'
+import { registerParallelAgentsWindow } from './parallel-agents-window'
 import { registerExternalLinkNavigation } from './external-link-navigation'
 import { captureCodeReadSnapshots, getCodeReadSnapshot } from './code-reading'
 import { getConversationNavigation } from './workspace'
@@ -1449,6 +1450,7 @@ app.whenReady().then(async () => {
   })
   ipcMain.handle('projects:get', () => getProjectsForRenderer())
   registerMessageNavigation({ getMainWindow: () => mainWindow, getEntries: getConversationNavigation, loadRenderer, icon: getAppIconPath() })
+  registerParallelAgentsWindow({ getMainWindow: () => mainWindow, loadRenderer, icon: getAppIconPath() })
   registerCodeReadingWindow({
     getMainWindow: () => mainWindow,
     getSnapshot: async ({ projectId, conversationId, messageId, sourceLink }) =>

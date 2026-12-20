@@ -360,10 +360,12 @@ function FunctionCallMessage({
   block,
   projectId,
   conversationId,
+  runId,
 }: {
   block: Extract<AssistantMessageBlock, { type: 'function_call' }>
   projectId?: string
   conversationId?: string
+  runId?: string
 }): React.JSX.Element {
   const { t } = useTranslation()
   const [previewError, setPreviewError] = useState('')
@@ -381,7 +383,7 @@ function FunctionCallMessage({
     }
   }
 
-  const specialized = renderSpecializedToolCard(block)
+  const specialized = renderSpecializedToolCard(block, runId)
   if (specialized) return specialized
 
   return (
@@ -578,6 +580,12 @@ export const ConversationMessages = memo(function ConversationMessages({
   const historyRows = useMemo(() => conversationHistoryRows(messages), [messages])
   const rows = useMemo(() => mergeConversationRows(historyRows, conversationLiveRows(progress, messages)), [historyRows, progress, messages])
   const latestPlanId = useMemo(() => latestPlanCardId(rows), [rows])
+  const liveRunId = useMemo(() => {
+    for (let index = messages.length - 1; index >= 0; index--) {
+      if (messages[index].role === 'user') return messages[index].turn?.runId
+    }
+    return undefined
+  }, [messages])
   const createdAt = conversationTurn ? new Date(conversationTurn.startedAt).toISOString() : undefined
   return (
     <PlanCardsProvider latestId={latestPlanId}>
@@ -606,7 +614,7 @@ export const ConversationMessages = memo(function ConversationMessages({
             onContinue={onContinue}
           />
         ) : (
-          <LiveConversationRow row={row} projectId={projectId} conversationId={conversationId} createdAt={createdAt} />
+          <LiveConversationRow row={row} projectId={projectId} conversationId={conversationId} createdAt={createdAt} runId={liveRunId} />
         )}
       />
     </PlanCardsProvider>
@@ -625,12 +633,13 @@ function LiveAssistantContent({ content, createdAt }: { content: string; created
 }
 
 function LiveFunctionCallMessage({
-  block,
+  block, runId,
 }: {
   block: Extract<AssistantMessageBlock, { type: 'function_call' }>
+  runId?: string
 }): React.JSX.Element {
   const { t } = useTranslation()
-  const specialized = renderSpecializedToolCard(block)
+  const specialized = renderSpecializedToolCard(block, runId)
   if (specialized) return specialized
   return (
     <LazyDetails className="function-call" summary={block.name}>
@@ -642,10 +651,11 @@ function LiveFunctionCallMessage({
   )
 }
 
-const LiveConversationRow = memo(function LiveConversationRow({ row, projectId, conversationId, createdAt }: {
+const LiveConversationRow = memo(function LiveConversationRow({ row, projectId, conversationId, createdAt, runId }: {
   row: Exclude<ConversationRenderRow, { kind: 'message' }>
   projectId: string
   conversationId: string
+  runId?: string
   createdAt?: string
 }): React.JSX.Element {
   if (row.kind === 'stream') {
@@ -653,7 +663,7 @@ const LiveConversationRow = memo(function LiveConversationRow({ row, projectId, 
       <div className="message assistant live-response">
         {row.block.type === 'content'
           ? <LiveAssistantContent content={row.block.content} createdAt={createdAt} />
-          : <LiveFunctionCallMessage block={row.block} />}
+          : <LiveFunctionCallMessage block={row.block} runId={runId} />}
       </div>
     )
   }
@@ -667,11 +677,11 @@ const LiveConversationRow = memo(function LiveConversationRow({ row, projectId, 
       ) : item.block.type === 'content' ? (
         <MemoAssistantContent content={item.block.content} createdAt={createdAt} />
       ) : (
-        <MemoFunctionCallMessage block={item.block} projectId={projectId} conversationId={conversationId} />
+        <MemoFunctionCallMessage block={item.block} projectId={projectId} conversationId={conversationId} runId={runId} />
       )}
     </div>
   )
 }, (previous, next) => previous.projectId === next.projectId && previous.conversationId === next.conversationId &&
-  previous.createdAt === next.createdAt && previous.row.id === next.row.id &&
+  previous.runId === next.runId && previous.createdAt === next.createdAt && previous.row.id === next.row.id &&
   (previous.row.kind === 'live' && next.row.kind === 'live' ? previous.row.item === next.row.item :
     previous.row.kind === 'stream' && next.row.kind === 'stream' && previous.row.block === next.row.block))
