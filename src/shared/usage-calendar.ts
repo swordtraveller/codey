@@ -1,5 +1,21 @@
 import type { UsageAnalytics, UsageTotals } from './usage-analytics'
 
+const tokenUnits = ['K', 'M', 'B', 'T']
+export function formatDailyTokenTotal(value: number | null): string {
+  if (value === null) return '—'
+  const exact = value.toLocaleString()
+  if (value < 1_000) return exact
+
+  // Round in hundredths of a unit before deciding whether to promote it. T is the ceiling.
+  let unit = 0
+  let hundredth = 10
+  while (unit < tokenUnits.length - 1 && Math.round(value / hundredth) >= 100_000) {
+    unit += 1
+    hundredth *= 1_000
+  }
+  return `${exact}≈${Math.round(value / hundredth) / 100}${tokenUnits[unit]}`
+}
+
 export function localDateKey(date: Date): string {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
 }
