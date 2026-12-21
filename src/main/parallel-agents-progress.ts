@@ -10,7 +10,19 @@ export class ParallelAgentsProgressStore {
     if (snapshot.finished) return snapshot
     const key = JSON.stringify([runId, snapshot.id])
     const existing = this.batches.get(key)
-    if (existing) return existing
+    if (existing && !existing.finished) {
+      // Streaming providers can revise arguments before execution. Keep open viewers
+      // attached to the same object, with a new revision for the revised task list.
+      if (existing.agents.every(agent => agent.state === 'pending') &&
+          JSON.stringify(existing.agents.map(agent => agent.task)) !== JSON.stringify(snapshot.agents.map(agent => agent.task))) {
+        existing.agents = snapshot.agents
+        existing.revision++
+      }
+      return existing
+    }
+    // A provider retry can reuse an ID. Preserve the old viewer object and give
+    // the new attempt a distinct version for card polling.
+    if (existing) snapshot.revision = existing.revision + 1
     this.batches.set(key, snapshot)
     return snapshot
   }

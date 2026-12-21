@@ -68,8 +68,9 @@ function setup(modelRequestsPerRound = 12, tokensPerRound?: number) {
     signal: controller.signal, onEvent: async payload => { await journal.append('run', payload) },
   })
   const execute = vi.fn(async () => undefined)
-  const run = () => develop(project, model, contextConfig, limits,
-    [{ id: 'user', role: 'user', content: 'parent-only' }], undefined, undefined, {
+  const run = (onProgress?: Parameters<typeof develop>[5], onCheckpoint?: NonNullable<Parameters<typeof develop>[7]>['onCheckpoint']) => develop(project, model, contextConfig, limits,
+    [{ id: 'user', role: 'user', content: 'parent-only' }], onProgress, undefined, {
+      onCheckpoint,
       agent: kernel.root, parallelAgents, conversationId: 'conversation', hotLongTermContent: 'private-memory',
       mcpProvider: { tools: [], instructions: 'private-instructions', execute },
       onRunEvent: async payload => { await journal.append('run', { ...payload, agentId: kernel.root.agentId }) },
@@ -78,6 +79,70 @@ function setup(modelRequestsPerRound = 12, tokensPerRound?: number) {
 }
 
 describe('Parallel read-only agents', () => {
+  it.each([true, false])('registers a pending snapshot before the first visible card (stream=%s)', async (streaming) => {
+    const { kernel, run, runId } = setup()
+    const message = { tool_calls: [batch('early task')] }
+    vi.stubGlobal('fetch', vi.fn(async (_url, init) => {
+      const body: RequestBody = JSON.parse(init.body)
+      if (!body.messages.some(m => m.content === 'parent-only')) return reply({ content: 'child report' })
+      if (body.messages.some(m => m.role === 'tool')) return reply({ content: 'combined' })
+      return streaming ? reply(message) : Response.json({ choices: [{ message }] })
+    }))
+    let checked = false
+    const result = await run(update => {
+      const blocks = update.type === 'replace-stream' ? update.blocks : update.type === 'commit-stream' ?
+        update.items.flatMap(item => item.type === 'block' ? [item.block] : []) : []
+      if (!checked && blocks.some(block => block.type === 'function_call')) {
+        expect(parallelAgentsProgress.get(runId, 'call-0')).toMatchObject({ finished: false, agents: [{ task: 'early task', state: 'pending' }] })
+        expect(kernel.snapshots()).toHaveLength(1)
+        checked = true
+      }
+    })
+    expect(checked).toBe(true)
+    expect(result.error).toBeUndefined()
+    expect(parallelAgentsProgress.get(runId, 'call-0')?.finished).toBe(true)
+    kernel.finish(kernel.root.agentId, 'completed')
+  })
+
+  it('terminates an early snapshot if cancelled at the checkpoint before tool execution', async () => {
+    const { kernel, controller, run, runId } = setup()
+    const fetchMock = vi.fn(async () => reply({ tool_calls: [batch('never started')] }))
+    vi.stubGlobal('fetch', fetchMock)
+    const result = await run(undefined, async messages => {
+      if (messages.some(message => message.toolCalls?.length)) {
+        expect(parallelAgentsProgress.get(runId, 'call-0')?.agents[0].state).toBe('pending')
+        controller.abort()
+      }
+    })
+    expect(result.stopped).toBe(true)
+    expect(kernel.snapshots()).toHaveLength(1)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(parallelAgentsProgress.get(runId, 'call-0')).toMatchObject({ finished: true, agents: [{ state: 'parent_terminated' }] })
+  })
+
+  it('counts only executed batches after malformed JSON and supports provider-reused call IDs', async () => {
+    const { kernel, parallelAgents, runId } = setup(15)
+    vi.stubGlobal('fetch', vi.fn(async () => reply({ content: 'done' })))
+    const malformed = batch('bad')
+    malformed.function.arguments = '{"tasks":["unescaped "quote""]}'
+    parallelAgents.prepare(malformed)
+    expect(parallelAgentsProgress.get(runId, malformed.id)).toBeUndefined()
+    await expect(parallelAgents.execute(malformed)).rejects.toThrow('escape quotes')
+    expect(kernel.snapshots()).toHaveLength(1)
+    const first = JSON.parse(await parallelAgents.execute(batch('first')))
+    expect(first.execution).toEqual({ batch: 1, concurrentTasks: 1, previousTasks: 0 })
+    const original = parallelAgentsProgress.get(runId, 'call-0')!
+    const secondCall = batch('second', 'third')
+    parallelAgents.prepare(secondCall)
+    expect(parallelAgentsProgress.get(runId, 'call-0')).toMatchObject({ finished: false, agents: [{ task: 'second', state: 'pending' }, { task: 'third', state: 'pending' }] })
+    const second = JSON.parse(await parallelAgents.execute(secondCall))
+    expect(second.execution).toEqual({ batch: 2, concurrentTasks: 2, previousTasks: 1 })
+    expect(original.agents).toHaveLength(1)
+    expect(original.agents[0].report).toBe('done')
+    expect(parallelAgentsProgress.get(runId, 'call-0')?.agents.every(agent => agent.state === 'completed')).toBe(true)
+    kernel.finish(kernel.root.agentId, 'completed')
+  })
+
   it('persists complete reports, follows Unicode-safe cursors and exports a run-scoped timeline', async () => {
     const { kernel, run, parallelAgents } = setup(10, 150_000)
     const report = 'a'.repeat(2399) + '🧪' + 'b'.repeat(5500) + 'final evidence'
@@ -167,6 +232,25 @@ describe('Parallel read-only agents', () => {
     kernel.finish(kernel.root.agentId, 'failed')
   })
 
+  it('finishes a streamed snapshot when the provider truncates its tool call before execution', async () => {
+    const { kernel, run, runId } = setup()
+    const chunk = { choices: [{ delta: { tool_calls: [batch('discarded task')] }, finish_reason: 'length' }] }
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`,
+      { headers: { 'content-type': 'text/event-stream' } })))
+    let visible = false
+    const result = await run(update => {
+      if (update.type === 'replace-stream' && update.blocks.some(block => block.type === 'function_call')) {
+        expect(parallelAgentsProgress.get(runId, 'call-0')?.finished).toBe(false)
+        visible = true
+      }
+    })
+    expect(visible).toBe(true)
+    expect(result.incompleteOutput).toBe(true)
+    expect(kernel.snapshots()).toHaveLength(1)
+    expect(parallelAgentsProgress.get(runId, 'call-0')).toMatchObject({ finished: true, agents: [{ state: 'failed' }] })
+    kernel.finish(kernel.root.agentId, 'failed')
+  })
+
   it('rejects unaffordable requests before the provider is called', async () => {
     const { kernel, run } = setup(5, 100)
     const fetchMock = vi.fn()
@@ -225,6 +309,7 @@ describe('Parallel read-only agents', () => {
     expect(result.agentMessages.map(m => m.role)).toEqual(['user', 'assistant', 'tool', 'assistant'])
     const output = JSON.parse(result.agentMessages[2].content!)
     expect(output.success).toBe(true)
+    expect(output.execution).toEqual({ batch: 1, concurrentTasks: 2, previousTasks: 0 })
     expect(snapshot).toMatchObject({ finished: true, agents: [{ state: 'completed', report: 'report-first' }, { state: 'completed', report: 'report-second' }] })
     expect(output.results.map((r: { report: string }) => r.report)).toEqual(['report-first', 'report-second'])
     expect(result.agentMessages.at(-1)?.content).toBe('combined')

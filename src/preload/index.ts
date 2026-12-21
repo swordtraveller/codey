@@ -91,6 +91,7 @@ contextBridge.exposeInMainWorld(
     getCodeReadData: (): Promise<CodeReadViewerData> => ipcRenderer.invoke('code-reading:data'),
     openParallelAgents: (input: ParallelAgentsViewInput): Promise<void> => ipcRenderer.invoke('parallel-agents:open', input),
     getParallelAgentsData: (revision?: number): Promise<ParallelAgentsViewData | null> => ipcRenderer.invoke('parallel-agents:data', revision),
+    getParallelAgentsProgress: (runId: string, id: string, revision?: number): Promise<ParallelAgentsViewData | null> => ipcRenderer.invoke('parallel-agents:progress', runId, id, revision),
     getProjects: () => ipcRenderer.invoke('projects:get'),
     getConversationMessages: (projectId: string, conversationId: string, before: string | null = null) => ipcRenderer.invoke('conversations:messages', projectId, conversationId, before),
     listSkills: (): Promise<InstalledSkill[]> => ipcRenderer.invoke('skills:list'),

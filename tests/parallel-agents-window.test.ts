@@ -90,3 +90,30 @@ it('reads versioned live data from the owning run and keeps finished card result
   open({ sender: parent.webContents }, { ...input, runId: 'run-a' })
   expect(data({ sender: windows()[2].webContents }).agents[0].report).toBe('Done')
 })
+
+
+it('lets only the main window poll existing, run-scoped progress with version checks', () => {
+  const parent = new BrowserWindow()
+  const progress = new ParallelAgentsProgressStore()
+  registerParallelAgentsWindow({ getMainWindow: () => parent, loadRenderer: vi.fn(), icon: '', progress })
+  const read = ipc.handlers.get('parallel-agents:progress')!
+  const event = { sender: parent.webContents }
+  expect(read(event, 'missing', input.id)).toBeNull()
+  expect(progress.get('missing', input.id)).toBeUndefined()
+  expect(() => read({ sender: {} }, 'run-a', input.id)).toThrow('owner')
+  for (const [run, id] of [[null, input.id], ['run-a', ''], ['run-a', 1]]) {
+    expect(() => read(event, run, id)).toThrow('identity')
+  }
+  progress.track('run-a', parseParallelAgentsView({ ...input, result: undefined })!)
+  progress.track('run-b', parseParallelAgentsView({ ...input, result: undefined })!)
+  expect(read(event, 'run-a', input.id)).toMatchObject({ revision: 0, finished: false })
+  expect(read(event, 'run-a', input.id, 0)).toBeNull()
+  progress.update('run-b', input.id, 0, { state: 'completed', report: 'Other run' })
+  expect(read(event, 'run-a', input.id, 0)).toBeNull()
+  ipc.handlers.get('parallel-agents:open')!(event, { ...input, runId: 'run-a', result: undefined })
+  expect(() => read({ sender: windows()[1].webContents }, 'run-a', input.id)).toThrow('owner')
+  progress.update('run-a', input.id, 0, { state: 'completed', report: 'Current run' })
+  expect(read(event, 'run-a', input.id, 0)).toMatchObject({ finished: true, agents: [{ report: 'Current run' }] })
+  parent.destroy()
+  expect(() => read(event, 'run-a', input.id)).toThrow('owner')
+})

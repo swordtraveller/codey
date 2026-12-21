@@ -39,6 +39,14 @@ export function registerParallelAgentsWindow({ getMainWindow, loadRenderer, icon
     })
     loadRenderer(window, { view: 'parallel-agents' })
   })
+  // Cards can read only runtime-owned snapshots; reads never create batches.
+  ipcMain.handle('parallel-agents:progress', (event, runId: string, id: string, revision?: number) => {
+    const parent = getMainWindow()
+    if (!parent || parent.isDestroyed() || event.sender !== parent.webContents) throw new Error('Invalid parallel-agents owner')
+    if (typeof runId !== 'string' || !runId || typeof id !== 'string' || !id) throw new Error('Invalid parallel-agents identity')
+    const data = progress.get(runId, id)
+    return !data || data.revision === revision ? null : data
+  })
   ipcMain.handle('parallel-agents:data', (event, revision?: number) => {
     if (!current || current.window.isDestroyed() || event.sender !== current.window.webContents) throw new Error('Invalid parallel-agents window')
     return current.data.revision === revision ? null : current.data

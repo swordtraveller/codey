@@ -550,7 +550,7 @@ export type ModelFailoverState = {
 }
 
 const reviewPolicy = [
-  'In reviews, prioritize reproducible user impact. Label evidence as tested, source-confirmed, inference or suggestion. Never invent measured coverage, timings or failures.',
+  'In reviews, prioritize reproducible user impact. Label evidence as tested, source-confirmed, inference or suggestion. Never invent measured coverage, timings or failures. Without a coverage run, name the untested paths instead of claiming a numeric coverage percentage.',
   'P0: data loss, critical malfunction or release blocker. P1: significant defect or missing critical safeguards. P2: maintainability or measured performance. P3: style or speculative optimization.',
   'Check state transitions and persistence across restart. A single file or absent abstraction alone is not a blocker.',
 ].join(' ')
@@ -776,7 +776,7 @@ export function createAgentSystemMessage(
       'Inspect relevant files before editing. Prefer file_patch for a unique local change and file_write for complete file creation or replacement.',
       'Use file and project tools for general development work.',
       reviewPolicy,
-      'When combining agent reports, cite source paths and distinguish findings from ruled-out issues. Verify disputed or high-impact claims; flag missing evidence, failed agents and incomplete reports.',
+      'When combining agent reports, cite source paths and distinguish findings from ruled-out issues. Verify disputed or high-impact claims; flag missing evidence, failed agents and incomplete reports. Use parallel_agents execution metadata to report the actual batches; three completed agents across separate calls are not three agents running concurrently. Acknowledge tool retries that affected execution.',
       codeReadLinkPrompt,
       architecturePrompt,
       'Some specialized toolsets are hidden to keep the tool list small (python, node, frontend, git, docker). Call find_hidden_toolset with the keyword before attempting work in that domain; the tools are appended from the next request onward for the whole conversation.',
@@ -963,6 +963,7 @@ export async function develop(
 
   try {
     for (let requestIndex = 0; requestIndex < agentLimits.modelRequestsPerRound; requestIndex += 1) {
+      parallel?.finishPending()
       throwIfAborted(runtime?.signal)
       await runtime?.onCheckpoint?.(toStoredMessages(history), failoverState.currentModelId)
       // Budget warning: when the round is down to its last model request,
@@ -1121,6 +1122,7 @@ export async function develop(
       // A hidden tool unlocked mid-batch is not authorized until the next request.
       const registered = new Set(tools.map(toolName).filter(Boolean))
       const commitPartial = (content?: string | null): void => {
+        parallel?.finishPending()
         if (content) {
           const item: DevelopmentTimelineItem = { type: 'block', block: { type: 'content', content } }
           timeline.push(item)
@@ -1131,11 +1133,15 @@ export async function develop(
       let response: ChatResponse
       try {
           response = await requestCompletion(config, requestMessages, tools, (message) => {
+            for (const call of message.tool_calls ?? []) {
+              if (registered.has(call.function.name)) parallel?.prepare(call)
+            }
             onProgress?.({ type: 'replace-stream', blocks: toMessageBlocks(message) })
           }, runtime?.signal, { ...runtime, requestIndex, failoverState, inputTokens: managed.metrics.compressedTokens }, (providerName, modelName) => {
             if (runtime?.commandRuntime) runtime.commandRuntime.sessionModelName = modelName
             onProgress?.({ type: 'model-changed', providerName, modelName })
           }, (event) => {
+            parallel?.finishPending()
             onProgress?.({ type: 'clear-stream' })
             const item: DevelopmentTimelineItem = { type: 'model-request', event }
             timeline.push(item)
@@ -1243,6 +1249,9 @@ export async function develop(
         }
       }
 
+      for (const call of toolCalls) {
+        if (registered.has(call.function.name)) parallel?.prepare(call)
+      }
       const responseBlocks = toMessageBlocks(message)
       const responseItems = responseBlocks.map((block) => ({ type: 'block' as const, block }))
       timeline.push(...responseItems)
@@ -1435,6 +1444,7 @@ export async function develop(
       error: stopped ? undefined : aborted ? interruptionMessage(agent) : error instanceof Error ? error.message : 'Request failed',
     }
   } finally {
+    parallel?.finishPending()
     contextWorker.dispose()
   }
 }

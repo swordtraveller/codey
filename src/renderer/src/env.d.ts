@@ -89,6 +89,7 @@ declare global {
       getCodeReadData(): Promise<CodeReadViewerData>
       openParallelAgents(input: ParallelAgentsViewInput): Promise<void>
       getParallelAgentsData(revision?: number): Promise<ParallelAgentsViewData | null>
+      getParallelAgentsProgress(runId: string, id: string, revision?: number): Promise<ParallelAgentsViewData | null>
       getProjects(): Promise<Project[]>
       getConversationMessages(projectId: string, conversationId: string, before?: string | null): Promise<ConversationMessagePage>
       listSkills(): Promise<InstalledSkill[]>

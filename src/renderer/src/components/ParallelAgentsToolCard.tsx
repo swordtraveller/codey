@@ -1,8 +1,9 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { AssistantMessageBlock } from '../../../shared/types'
 import type { ParallelAgentsViewData } from '../../../shared/parallel-agents-view'
 import { LazyDetails } from './LazyDetails'
+import { startParallelAgentsRefresh } from '../parallel-agents-refresh'
 
 export function ParallelAgentsToolCard({ block, snapshot, runId }: {
   block: Extract<AssistantMessageBlock, { type: 'function_call' }>
@@ -12,7 +13,23 @@ export function ParallelAgentsToolCard({ block, snapshot, runId }: {
   const { t } = useTranslation()
   const [error, setError] = useState(false)
   const [opening, setOpening] = useState(false)
-  const completed = snapshot.agents.filter((agent) => agent.state === 'completed').length
+  const [live, setLive] = useState<{ key: string; data: ParallelAgentsViewData } | null>(null)
+  const key = JSON.stringify([runId, block.id])
+  useEffect(() => {
+    if (!runId || snapshot.finished) return
+    return startParallelAgentsRefresh({
+      read: (revision) => window.codey.getParallelAgentsProgress(runId, block.id, revision),
+      onData: (data) => setLive({ key, data }),
+      onError: () => undefined,
+      isVisible: () => !document.hidden,
+      onVisibilityChange: (listener) => {
+        document.addEventListener('visibilitychange', listener)
+        return () => document.removeEventListener('visibilitychange', listener)
+      },
+    })
+  }, [runId, block.id, snapshot.finished, key])
+  const data = snapshot.finished ? snapshot : live?.key === key ? live.data : snapshot
+  const completed = data.agents.filter((agent) => agent.state === 'completed').length
   const open = async (): Promise<void> => {
     setError(false)
     setOpening(true)
@@ -22,7 +39,7 @@ export function ParallelAgentsToolCard({ block, snapshot, runId }: {
   }
   return <div className="parallel-agents-tool-card">
     <div className="parallel-agents-card-bar">
-      <span><strong>{block.name}</strong><span className="parallel-agents-card-count">{t('parallelAgentsProgress', { completed, total: snapshot.agents.length })}</span></span>
+      <span><strong>{block.name}</strong><span className="parallel-agents-card-count">{t('parallelAgentsProgress', { completed, total: data.agents.length })}</span></span>
       <button type="button" disabled={opening} onClick={() => void open()}>{t('parallelAgentsOpen')} <span aria-hidden="true">↗</span></button>
     </div>
     {error && <p className="tool-preview-error" role="alert">{t('parallelAgentsOpenError')}</p>}

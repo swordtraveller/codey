@@ -49,3 +49,22 @@ it('bounds completed retention while keeping active batches and open-window refe
   expect(old.finished).toBe(true)
   expect(old.agents.every(agent => agent.state === 'cancelled')).toBe(true)
 })
+
+
+it('revises pending arguments without detaching viewers, then freezes tasks once execution starts', () => {
+  const store = new ParallelAgentsProgressStore()
+  const original = store.track('run', pending())
+  const revised = parseParallelAgentsView({ id: 'call', parameters: JSON.stringify({ tasks: ['Updated runtime', 'UI', 'Tests'] }) })!
+  expect(store.track('run', revised)).toBe(original)
+  expect(original).toMatchObject({ revision: 1, agents: [{ task: 'Updated runtime' }, { task: 'UI' }, { task: 'Tests' }] })
+  store.update('run', 'call', 0, { state: 'running' })
+  store.track('run', pending())
+  expect(original.agents.map(agent => agent.task)).toEqual(['Updated runtime', 'UI', 'Tests'])
+  store.finish('run', 'call', 'failed')
+  const retry = store.track('run', pending())
+  expect(retry).not.toBe(original)
+  expect(retry).toMatchObject({ revision: original.revision + 1, finished: false, agents: [{ state: 'pending' }, { state: 'pending' }] })
+  store.update('run', 'call', 0, { state: 'running' })
+  expect(original.finished).toBe(true)
+  expect(original.agents.every(agent => agent.state === 'failed')).toBe(true)
+})
