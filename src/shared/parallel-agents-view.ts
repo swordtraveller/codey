@@ -5,6 +5,9 @@ export type ParallelAgentView = {
   index: number
   task: string
   agentId: string
+  taskId?: string
+  reportId?: string
+  artifactId?: string
   state: AgentState | 'pending'
   report?: string
   error?: string
@@ -33,11 +36,16 @@ export function parseParallelAgentsView(input: ParallelAgentsViewInput): Paralle
       if (!item || !Number.isInteger(item.index) || item.index < 0 || item.index >= tasks.length || seen.has(item.index)
         || typeof item.agentId !== 'string' || !item.agentId
         || !agentStates.includes(item.state) || item.state === 'running'
+        || (item.taskId !== undefined && typeof item.taskId !== 'string')
+        || (item.reportId !== undefined && typeof item.reportId !== 'string')
+        || (item.artifactId !== undefined && typeof item.artifactId !== 'string')
         || (item.report !== undefined && typeof item.report !== 'string')
         || (item.error !== undefined && typeof item.error !== 'string')
         || (item.truncated !== undefined && typeof item.truncated !== 'boolean')) return null
       seen.add(item.index)
-      agents.push({ index: item.index, task: tasks[item.index], agentId: item.agentId, state: item.state,
+      agents.push({ index: item.index, task: tasks[item.index], agentId: item.agentId,
+        ...(item.taskId ? { taskId: item.taskId } : {}), ...(item.reportId ? { reportId: item.reportId } : {}),
+        ...(item.artifactId ? { artifactId: item.artifactId } : {}), state: item.state,
         report: item.report, error: item.error, truncated: item.truncated === true })
     }
     return { id: input.id, agents: agents.sort((a, b) => a.index - b.index), revision: 1, finished: true }

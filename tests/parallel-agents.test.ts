@@ -157,7 +157,7 @@ describe('Parallel read-only agents', () => {
       if (!tools.length) return reply({ tool_calls: [batch('review')] })
       const item = tools.length === 1 ? JSON.parse(tools[0].content).results[0] : JSON.parse(tools.at(-1)!.content)
       if (!item.truncated) return reply({ content: 'combined' })
-      return reply({ tool_calls: [{ ...call('read_agent_report', { agent_id: item.agentId, offset: item.next_offset }), id: `call-${tools.length}` }] })
+      return reply({ tool_calls: [{ ...call('read_agent_report', { report_id: item.reportId, offset: item.next_offset }), id: `call-${tools.length}` }] })
     }))
     const result = await run()
     expect(result.error).toBeUndefined()
@@ -167,6 +167,7 @@ describe('Parallel read-only agents', () => {
     expect(tools).toHaveLength(3)
     const preview = tools[0].results[0]
     expect(preview).toMatchObject({ state: 'completed', truncated: true, next_offset: 2399 })
+    expect(typeof preview.reportId).toBe('string')
     expect(preview.report + tools[1].report + tools[2].report).toBe(report)
     expect(tools[2].next_offset).toBeNull()
     for (const offset of [2400, -1, 1.5, report.length]) {
@@ -195,7 +196,7 @@ describe('Parallel read-only agents', () => {
     const output = JSON.parse(await parallelAgents.execute(batch('review')))
     expect(output.success).toBe(false)
     expect(output.results[0]).toMatchObject({ state: 'failed', report: 'unfinished', error: expect.stringContaining('incomplete') })
-    expect(journal.all().at(-1)).toMatchObject({ state: 'failed', report: 'unfinished' })
+    expect(journal.all().at(-1)).toMatchObject({ type: 'task', state: 'failed', report: 'unfinished' })
     kernel.finish(kernel.root.agentId, 'completed')
   })
 

@@ -2,11 +2,14 @@ import { agentStates, type AgentState } from './agent-state'
 import { isModelUsage, type ModelUsage } from './model-usage'
 import { isDagSnapshot, type DagSnapshot } from './dag'
 import { isTodoSnapshot, type TodoSnapshot } from './todo'
+import { taskStates, type TaskState } from './task-state'
 
 /** Run is an execution attempt; a normal end does not assert that the user's goal was verified. */
 export type TaskRunStatus = 'running' | 'normal' | 'failed' | 'stopped'
 export type RunEventPayload = { agentId?: string } & (
-  | { type: 'subagent'; agentId: string; parentAgentId: string; toolCallId: string; index: number; state: AgentState; report?: string; previewTruncated?: boolean; error?: string }
+  | { type: 'subagent'; agentId: string; parentAgentId: string; toolCallId: string; index: number; state: AgentState; report?: string; previewTruncated?: boolean; error?: string; taskId?: string; reportId?: string; artifactId?: string }
+  | { type: 'task'; taskId: string; parentTaskId?: string; label?: string; state: TaskState; attempt: number; artifactIds: readonly string[]; error?: string; report?: string }
+  | { type: 'artifact'; taskId: string; artifactId: string; artifactType: string; summary: string; evidence?: readonly string[]; affectedFiles?: readonly string[]; confidence?: number; validationStatus?: string }
   | { type: 'run-started'; userMessageId: string; taskId: string; continuedFromRunId?: string; tokenLimit?: number }
   | { type: 'run-finished'; status: Exclude<TaskRunStatus, 'running'>; error?: string }
   | {
@@ -54,6 +57,8 @@ export function isTaskRunEvent(value: unknown): value is TaskRunEvent {
   const text = (key: string): boolean => typeof event[key] === 'string' && (event[key] as string).length > 0
   const optionalText = (key: string): boolean => event[key] === undefined || typeof event[key] === 'string'
   const optionalCount = (key: string): boolean => event[key] === undefined || (Number.isSafeInteger(event[key]) && Number(event[key]) >= 0)
+  const stringArray = (key: string): boolean => Array.isArray(event[key]) && (event[key] as unknown[]).every(item => typeof item === 'string')
+  const optionalStringArray = (key: string): boolean => event[key] === undefined || stringArray(key)
   if (event.version !== 1 || !Number.isInteger(event.sequence) || Number(event.sequence) < 1
     || !text('id') || !text('runId') || !text('at') || !Number.isFinite(Date.parse(String(event.at)))) return false
   if (event.agentId !== undefined && !text('agentId')) return false
@@ -62,6 +67,13 @@ export function isTaskRunEvent(value: unknown): value is TaskRunEvent {
       && Number.isInteger(event.index) && Number(event.index) >= 0 && agentStates.includes(event.state as AgentState)
       && optionalText('report') && optionalText('error')
       && (event.previewTruncated === undefined || typeof event.previewTruncated === 'boolean')
+      && optionalText('taskId') && optionalText('reportId') && optionalText('artifactId')
+    case 'task': return text('taskId') && taskStates.includes(event.state as TaskState) && Number.isInteger(event.attempt) && Number(event.attempt) >= 0
+      && stringArray('artifactIds') && optionalText('parentTaskId') && optionalText('label') && optionalText('error') && optionalText('report')
+    case 'artifact': return text('taskId') && text('artifactId') && text('artifactType') && text('summary')
+      && optionalStringArray('evidence') && optionalStringArray('affectedFiles')
+      && (event.confidence === undefined || (typeof event.confidence === 'number' && Number.isFinite(event.confidence)))
+      && optionalText('validationStatus')
     case 'run-started': return text('userMessageId') && text('taskId') && optionalText('continuedFromRunId') && optionalCount('tokenLimit')
     case 'run-finished': return ['normal', 'failed', 'stopped'].includes(String(event.status)) && optionalText('error')
     case 'model-call': return text('callId') && text('model') && Number.isInteger(event.requestIndex)
