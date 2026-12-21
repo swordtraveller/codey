@@ -1,18 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import { isTaskTerminal, type TaskState } from '../../shared/task-state'
+import { createArtifactRegistry, type ArtifactRegistry, type TaskArtifact, type TaskArtifactDraft } from '../artifact-registry'
 
-export type TaskArtifact = Readonly<{
-  artifactId: string
-  taskId: string
-  type: string
-  summary: string
-  evidence?: readonly string[]
-  affectedFiles?: readonly string[]
-  confidence?: number
-  validationStatus?: string
-}>
-
-export type TaskArtifactDraft = Omit<TaskArtifact, 'artifactId' | 'taskId'> & { artifactId?: string }
+export type { TaskArtifact, TaskArtifactDraft } from '../artifact-registry'
 
 export type TaskSpec = Readonly<{
   id?: string
@@ -101,11 +91,12 @@ type MutableTask<T> = {
   termination?: Extract<TaskState, 'cancelled' | 'timed_out'>
 }
 
-type Options = Readonly<{
+export type TaskSchedulerOptions = Readonly<{
   concurrency?: number
   signal?: AbortSignal
   onEvent?: (event: TaskSchedulerEvent) => void
   now?: () => number
+  artifactRegistry?: ArtifactRegistry
 }>
 
 export type TaskScheduler<T> = Readonly<{
@@ -128,14 +119,14 @@ function errorText(error: unknown): string {
 }
 
 /** A deterministic, bounded scheduler for one task batch. */
-export function createTaskScheduler<T>(options: Options = {}): TaskScheduler<T> {
+export function createTaskScheduler<T>(options: TaskSchedulerOptions = {}): TaskScheduler<T> {
   const concurrency = positiveInteger('concurrency', options.concurrency ?? 1)
   const now = options.now ?? Date.now
   const onEvent = options.onEvent
   const controller = new AbortController()
   const tasks = new Map<string, MutableTask<T>>()
   const executors = new Map<string, TaskExecutor<T>>()
-  const artifacts = new Map<string, TaskArtifact>()
+  const artifactRegistry = options.artifactRegistry ?? createArtifactRegistry()
   let order: string[] = []
   let running = 0
   let settled = false
@@ -191,21 +182,9 @@ export function createTaskScheduler<T>(options: Options = {}): TaskScheduler<T> 
     if (!draft || typeof draft.type !== 'string' || !draft.type || typeof draft.summary !== 'string') {
       throw new Error('Invalid task artifact')
     }
-    const artifactId = draft.artifactId || randomUUID()
-    if (artifacts.has(artifactId)) throw new Error(`Duplicate artifact id: ${artifactId}`)
-    const artifact: TaskArtifact = {
-      artifactId,
-      taskId: task.id,
-      type: draft.type,
-      summary: draft.summary,
-      ...(draft.evidence ? { evidence: [...draft.evidence] } : {}),
-      ...(draft.affectedFiles ? { affectedFiles: [...draft.affectedFiles] } : {}),
-      ...(draft.confidence !== undefined ? { confidence: draft.confidence } : {}),
-      ...(draft.validationStatus ? { validationStatus: draft.validationStatus } : {}),
-    }
-    artifacts.set(artifactId, artifact)
+    const artifact = artifactRegistry.publish(task.id, draft)
     task.artifacts.push(artifact)
-    task.artifactIds.push(artifactId)
+    task.artifactIds.push(artifact.artifactId)
     emit({ type: 'artifact-produced', taskId: task.id, artifact })
     return artifact
   }

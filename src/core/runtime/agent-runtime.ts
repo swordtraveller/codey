@@ -220,3 +220,5 @@ export function createAgentRuntime(options: AgentRuntimeOptions) {
     },
   }
 }
+
+export type AgentRuntime = ReturnType<typeof createAgentRuntime>

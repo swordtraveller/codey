@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import { parallelAgentsProgress } from './parallel-agents-progress'
 import { parseParallelAgentsView } from '../shared/parallel-agents-view'
-import { createAgentRuntime, type AgentScope } from '../core/runtime/agent-runtime'
-import { createTaskScheduler } from '../core/task/task-scheduler'
+import type { AgentScope } from '../core/runtime/agent-runtime'
+import { createCodeyKernel } from '../core/kernel'
 import type { RunEventPayload } from '../shared/task-run'
 import type { AgentState } from '../shared/agent-state'
 import type { AgentLimitsConfig, ContextManagementConfig, Project, RuntimeModelConfig } from '../shared/types'
@@ -103,6 +103,12 @@ type ChildPublicResult = {
   reportId?: string
 }
 
+type ChildRunData = {
+  report?: string
+  error?: string
+  reportId?: string
+}
+
 type ChildRunResult = {
   result: ChildPublicResult
   reportText?: string
@@ -120,24 +126,27 @@ function parseTasks(call: ToolCall): string[] {
   return tasks
 }
 
-/** The desktop owns the registry. Only the root loop gets the batch capability. */
+/** The desktop adapts Core execution ports to the existing model, journal, and UI services. */
 export function createProjectAgentRuntime(run: ProjectRun) {
   const { limits, model, project, conversationId, onEvent } = run
-  const kernel = createAgentRuntime({
-    taskId: run.taskId, runId: run.runId, signal: run.signal,
-    tools: 'registered', delegableTools: readTools, maxDepth: 1,
-    timeoutMs: 24 * 60 * 60_000,
-    tokenLimit: limits.tokensPerRound,
-    budget: { ...runBudget(limits, model, run.auditModel), children: maxChildren },
+  const kernel = createCodeyKernel<ChildRunData>({
+    agent: {
+      taskId: run.taskId, runId: run.runId, signal: run.signal,
+      tools: 'registered', delegableTools: readTools, maxDepth: 1,
+      timeoutMs: 24 * 60 * 60_000,
+      tokenLimit: limits.tokensPerRound,
+      budget: { ...runBudget(limits, model, run.auditModel), children: maxChildren },
+    },
+    childTools: readTools,
+    maxConcurrency: maxParallel,
   })
   const parentAgentId = kernel.root.agentId
   let active = false
   const reports = new Map<string, string>()
   const reportOwners = new Map<string, string>()
+  const childResults = new Map<string, ChildRunResult>()
   const pending = new Set<string>()
   let nextReportId = 1
-  let batchCount = 0
-  let startedTasks = 0
   let eventQueue = Promise.resolve()
 
   function publishRunEvent(payload: RunEventPayload): Promise<void> {
@@ -149,6 +158,75 @@ export function createProjectAgentRuntime(run: ProjectRun) {
   async function flushRunEvents(): Promise<void> {
     await eventQueue
   }
+
+  kernel.events.subscribe(async ({ event }) => {
+    if (event.type === 'agent-started') {
+      parallelAgentsProgress.update(run.runId, event.toolCallId, event.index, {
+        agentId: event.agentId, taskId: event.taskId, state: 'running',
+      })
+      await publishRunEvent({
+        type: 'subagent', agentId: event.agentId, parentAgentId: event.parentAgentId,
+        toolCallId: event.toolCallId, index: event.index, taskId: event.taskId, state: 'running',
+      })
+      return
+    }
+    if (event.type === 'agent-finished') {
+      const report = event.value?.report
+      const preview = report ? page(report, 0, previewSize) : undefined
+      const reportId = event.value?.reportId
+      const failure = event.state === 'completed'
+        ? undefined
+        : truncateOutput(event.state === 'failed' ? event.error || event.state : event.state, 500)
+      if (report && reportId) {
+        reports.set(event.agentId, report)
+        reports.set(reportId, report)
+        reportOwners.set(event.agentId, event.agentId)
+        reportOwners.set(reportId, event.agentId)
+      }
+      const result: ChildPublicResult = {
+        index: event.index, taskId: event.taskId, agentId: event.agentId, state: event.state,
+        ...(preview ?? {}), error: failure,
+        ...(report && (event.state !== 'completed' || !preview?.truncated) ? { report } : {}),
+        ...(reportId ? { reportId } : {}),
+      }
+      childResults.set(event.taskId, { result, reportText: report })
+      parallelAgentsProgress.update(run.runId, event.toolCallId, event.index, {
+        agentId: event.agentId, taskId: event.taskId, reportId, state: event.state,
+        report: preview?.report, truncated: preview?.truncated ?? false, error: failure,
+      })
+      await publishRunEvent({
+        type: 'subagent', agentId: event.agentId, parentAgentId: event.parentAgentId,
+        toolCallId: event.toolCallId, index: event.index, taskId: event.taskId, state: event.state,
+        report, previewTruncated: preview?.truncated, error: failure, reportId,
+      })
+      return
+    }
+
+    const scheduled = event.event
+    const payload: RunEventPayload = scheduled.type === 'artifact-produced'
+      ? {
+        type: 'artifact', taskId: scheduled.taskId, artifactId: scheduled.artifact.artifactId,
+        artifactType: scheduled.artifact.type, summary: scheduled.artifact.summary,
+        ...(scheduled.artifact.evidence ? { evidence: scheduled.artifact.evidence } : {}),
+        ...(scheduled.artifact.affectedFiles ? { affectedFiles: scheduled.artifact.affectedFiles } : {}),
+        ...(scheduled.artifact.confidence !== undefined ? { confidence: scheduled.artifact.confidence } : {}),
+        ...(scheduled.artifact.validationStatus ? { validationStatus: scheduled.artifact.validationStatus } : {}),
+      }
+      : {
+        type: 'task', taskId: scheduled.type === 'task-created' ? scheduled.task.id : scheduled.taskId,
+        ...(scheduled.type === 'task-created'
+          ? {
+            parentTaskId: scheduled.task.parentTaskId, label: scheduled.task.label,
+            state: scheduled.task.state, attempt: scheduled.task.attempts, artifactIds: scheduled.task.artifactIds,
+          }
+          : {
+            parentTaskId: scheduled.parentTaskId, state: scheduled.state, attempt: scheduled.attempt,
+            artifactIds: scheduled.artifactIds, error: scheduled.error,
+            ...(scheduled.state !== 'running' ? { report: childResults.get(scheduled.taskId)?.result.report } : {}),
+          }),
+      }
+    await publishRunEvent(payload)
+  })
 
   // Register only runtime-observed, valid calls before their card becomes visible.
   function prepare(call: ToolCall): void {
@@ -179,29 +257,26 @@ export function createProjectAgentRuntime(run: ProjectRun) {
     const owner = reportId ? reportOwners.get(reportId) : agentId
     return JSON.stringify({ agentId: owner, ...(reportId ? { reportId } : {}), ...page(report, offset, pageSize) })
   }
+
   function tools() {
     if (active || kernel.root.signal.aborted) return []
     const { children, requests } = kernel.remaining()
     return [...parallelAgentTools(requests, children), ...(reports.size ? [reportReader] : [])]
   }
 
-  async function runChild(child: AgentScope, task: string, index: number, toolCallId: string, taskId: string,
-    modelRequestsPerRound: number, lastUsedModelId?: string): Promise<ChildRunResult> {
-    const { agentId } = child
-    const event = { type: 'subagent' as const, agentId, parentAgentId, toolCallId, index, taskId }
+  async function runChild(child: AgentScope, task: string, taskId: string,
+    modelRequestsPerRound: number, lastUsedModelId?: string): Promise<ChildRunData> {
     let report: string | undefined
     let error: string | undefined
     try {
-      parallelAgentsProgress.update(run.runId, toolCallId, index, { agentId, taskId, state: 'running' })
-      await publishRunEvent({ ...event, state: 'running' })
       child.signal.throwIfAborted()
       const id = randomUUID()
       const result = await develop(project, model, run.contextConfig,
         { modelRequestsPerRound, toolCallsPerRequest: Math.min(8, limits.toolCallsPerRequest) },
         [{ id, role: 'user', content: task }], undefined, undefined, {
           agent: child, projectId: project.id, conversationId, latestUserMessageId: id,
-          lastUsedModelId, roundId: agentId, roundCount: 1,
-          onRunEvent: payload => publishRunEvent({ ...payload, agentId }),
+          lastUsedModelId, roundId: child.agentId, roundCount: 1,
+          onRunEvent: payload => publishRunEvent({ ...payload, agentId: child.agentId }),
         })
       const last = result.agentMessages.at(-1)
       if (!result.stopped && last?.role === 'assistant' && (!result.error || result.incompleteOutput)) report = last.content?.trim()
@@ -209,37 +284,12 @@ export function createProjectAgentRuntime(run: ProjectRun) {
       if (!report) error = result.error || 'No final report'
     } catch (cause) {
       error = cause instanceof Error ? cause.message : 'Child agent failed'
-    } finally {
-      kernel.finish(agentId, report && !error ? 'completed' : 'failed')
     }
-    const { state } = child.snapshot()
     const preview = report ? page(report, 0, previewSize) : undefined
-    const failure = state === 'completed' ? undefined : truncateOutput(state === 'failed' ? error || state : state, 500)
-    let reportId: string | undefined
-    if (report && preview?.truncated) {
-      reportId = `r${nextReportId++}`
-      reports.set(agentId, report)
-      reports.set(reportId, report)
-      reportOwners.set(agentId, agentId)
-      reportOwners.set(reportId, agentId)
-    }
-    parallelAgentsProgress.update(run.runId, toolCallId, index, {
-      agentId, taskId, reportId, state, report: preview?.report, truncated: preview?.truncated ?? false, error: failure,
-    })
-    // Persist before publishing the handle. Only a short preview enters parent history.
-    await publishRunEvent({ ...event, state, report, previewTruncated: preview?.truncated, error: failure, reportId })
-    return {
-      result: {
-        index, taskId, agentId, state, ...preview, error: failure,
-        // Successful truncated reports are persisted behind reportId and should not
-        // duplicate the full body in the parent tool result. Preserve partial output
-        // for failed/incomplete children for backwards-compatible diagnostics.
-        ...(report && (state !== 'completed' || !preview?.truncated) ? { report } : {}),
-        ...(reportId ? { reportId } : {}),
-      },
-      reportText: report,
-    }
+    const reportId = report && preview?.truncated ? `r${nextReportId++}` : undefined
+    return { report, error, reportId }
   }
+
   async function execute(call: ToolCall, lastUsedModelId?: string): Promise<string> {
     if (call.function.name === reportReader.function.name) return read(call)
     if (call.function.name !== toolName) throw new Error('Unknown agent tool')
@@ -253,104 +303,56 @@ export function createProjectAgentRuntime(run: ProjectRun) {
       const available = active ? 0 : capacity(requests, children)
       if (tasks.length > available) throw new Error(`Only ${available} child agents available; use direct tools or summarize`)
       const perChild = Math.min(maxChildRequests, Math.floor((requests - 1) / tasks.length))
-      const execution = { batch: ++batchCount, concurrentTasks: tasks.length, previousTasks: startedTasks }
-      startedTasks += tasks.length
       active = true
+      const taskIds = tasks.map((_, index) => `task-${call.id}-${index}`)
       try {
-        // One Core scheduler owns the batch lifecycle; the existing Agent Runtime still owns
-        // model budgets, read-only capabilities and child-agent cancellation.
-        const childPromises: Promise<ChildRunResult>[] = []
-        const childResults = new Map<string, ChildRunResult>()
-        const scheduler = createTaskScheduler<ChildPublicResult>({
-          concurrency: tasks.length,
-          signal: kernel.root.signal,
-          onEvent: event => {
-            const payload: RunEventPayload = event.type === 'artifact-produced'
-              ? {
-                type: 'artifact', taskId: event.taskId, artifactId: event.artifact.artifactId,
-                artifactType: event.artifact.type, summary: event.artifact.summary,
-                ...(event.artifact.evidence ? { evidence: event.artifact.evidence } : {}),
-                ...(event.artifact.affectedFiles ? { affectedFiles: event.artifact.affectedFiles } : {}),
-                ...(event.artifact.confidence !== undefined ? { confidence: event.artifact.confidence } : {}),
-                ...(event.artifact.validationStatus ? { validationStatus: event.artifact.validationStatus } : {}),
-              }
-              : {
-                type: 'task', taskId: event.type === 'task-created' ? event.task.id : event.taskId,
-                ...(event.type === 'task-created'
-                  ? { parentTaskId: event.task.parentTaskId, label: event.task.label, state: event.task.state, attempt: event.task.attempts, artifactIds: event.task.artifactIds }
-                  : {
-                    parentTaskId: event.parentTaskId, state: event.state, attempt: event.attempt,
-                    artifactIds: event.artifactIds, error: event.error,
-                    ...(event.state !== 'running' ? { report: childResults.get(event.taskId)?.result.report } : {}),
-                  }),
-              }
-            void publishRunEvent(payload).catch(() => undefined)
+        // Core owns task/agent lifecycles; this adapter supplies only the existing develop() host port.
+        const batch = await kernel.orchestrator.runBatch({
+          toolCallId: call.id,
+          parentAgentId,
+          parentTaskId: run.taskId,
+          tasks,
+          taskIds,
+          timeoutMs: childTimeoutMs,
+          concurrency: maxParallel,
+          metadata: { modelRequestsPerRound: perChild, lastUsedModelId },
+          execute: async context => {
+            const childRun = await runChild(context.agent, context.task, context.taskId,
+              context.metadata.modelRequestsPerRound, context.metadata.lastUsedModelId)
+            const preview = childRun.report ? page(childRun.report, 0, previewSize) : undefined
+            const success = Boolean(childRun.report) && !childRun.error
+            return {
+              value: childRun,
+              success,
+              ...(!success ? { error: childRun.error || 'No final report' } : {}),
+              ...(childRun.report ? {
+                artifacts: [{
+                  type: 'agent-report',
+                  summary: preview?.report || 'Agent report generated',
+                  ...(childRun.reportId ? { evidence: [`report_id:${childRun.reportId}`] } : {}),
+                  validationStatus: 'unverified',
+                }],
+              } : {}),
+            }
           },
         })
-        tasks.forEach((task, index) => {
-          const taskId = `task-${call.id}-${index}`
-          scheduler.add({ id: taskId, parentTaskId: run.taskId, label: task, timeoutMs: childTimeoutMs }, async context => {
-            let child: AgentScope | undefined
-            let removeAbort: () => void = () => {}
-            try {
-              child = kernel.spawn(parentAgentId, { tools: readTools, timeoutMs: childTimeoutMs })
-              const abortChild = () => { try { kernel.cancel(child!.agentId) } catch { /* already terminal */ } }
-              if (context.signal.aborted) abortChild()
-              else {
-                context.signal.addEventListener('abort', abortChild, { once: true })
-                removeAbort = () => context.signal.removeEventListener('abort', abortChild)
-              }
-              const childPromise = runChild(child, task, index, call.id, taskId, perChild, lastUsedModelId)
-              childPromises.push(childPromise)
-              const childRun = await childPromise
-              childResults.set(taskId, childRun)
-              return {
-                value: childRun.result,
-                success: childRun.result.state === 'completed',
-                ...(childRun.result.error ? { error: childRun.result.error } : {}),
-                ...(childRun.reportText ? {
-                  artifacts: [{
-                    type: 'agent-report',
-                    summary: childRun.result.report || 'Agent report generated',
-                    ...(childRun.result.reportId ? { evidence: [`report_id:${childRun.result.reportId}`] } : {}),
-                    validationStatus: childRun.result.state === 'completed' ? 'unverified' : 'failed',
-                  }],
-                } : {}),
-              }
-            } catch (cause) {
-              const error = cause instanceof Error ? cause.message : 'Child agent failed'
-              return {
-                value: {
-                  index, taskId, agentId: child?.agentId ?? `task-agent-${index}`,
-                  state: 'failed' as const, error,
-                },
-                success: false,
-                error,
-              }
-            } finally {
-              removeAbort()
-            }
-          })
-        })
-        // Keep the old contract: the parent tool does not close until child loops and
-        // their terminal journal writes have drained, even after parent cancellation.
-        const taskResults = await scheduler.run()
-        await Promise.allSettled(childPromises)
+        // Preserve the durable journal contract: all child reports and terminal records drain before returning.
         await flushRunEvents()
         kernel.root.signal.throwIfAborted()
-        const results = taskResults.map(taskResult => {
-          const fallback = {
-            index: tasks.findIndex((_, index) => taskResult.id === `task-${call.id}-${index}`),
-            taskId: taskResult.id,
-            agentId: `task-agent-${taskResult.id}`,
-            state: taskResult.state === 'timed_out' ? 'timeout' as const : 'failed' as const,
-            error: taskResult.error,
+        const results = batch.results.map(taskResult => {
+          const childOutput = taskResult.value
+          const materialized = childResults.get(taskResult.id)?.result
+          const fallback: ChildPublicResult = {
+            index: taskIds.indexOf(taskResult.id), taskId: taskResult.id,
+            agentId: childOutput?.agentId ?? `task-agent-${taskResult.id}`,
+            state: childOutput?.agentState ?? (taskResult.state === 'timed_out' ? 'timeout' : 'failed'),
+            error: childOutput?.error || taskResult.error,
           }
-          const value = taskResult.value ?? fallback
+          const value = materialized ?? fallback
           const artifactId = taskResult.artifacts[0]?.artifactId
           return { ...value, taskId: taskResult.id, ...(artifactId ? { artifactId } : {}) }
         })
-        return JSON.stringify({ success: results.every(item => item.state === 'completed'), execution, results })
+        return JSON.stringify({ success: results.every(item => item.state === 'completed'), execution: batch.execution, results })
       } finally {
         active = false
       }
