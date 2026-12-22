@@ -1,13 +1,22 @@
 # Codey Core
 
-`createCodeyKernel` is the run-scoped composition root for the Agent Runtime, bounded Task Scheduler, ordered event bus, shared Artifact Registry, and Agent Orchestrator. The Core modules use plain TypeScript/Node APIs and can be exercised without starting Electron.
+`createCodeyKernel` composes a run-scoped Agent Runtime, bounded Task Scheduler, ordered event bus, shared Artifact Registry and Agent Orchestrator. `runAgentLoop` drives one round for either the root scope or a child scope. Both are exported from `src/core/index.ts` and work in Node without Electron.
 
-## Host boundary
+## Execution boundary
 
-The Core owns task/agent lifecycle, cancellation propagation, scheduling, event order, and artifact identity. Host adapters provide model execution, tool dispatch, context construction, persistence, and UI updates through the orchestrator execution port and event subscription. The current `parallel-agents.ts` adapter implements the `AgentExecutionPort` by supplying `develop()` for child execution and maps Core events onto existing progress cards and run-journal records.
+Core admits logical model requests against the scope and round budgets. It snapshots available tools for each request, asks the context and model ports for a response, and either returns text or dispatches tools in order. It rejects oversized batches as a unit, forbids tool execution on the last request, and never executes truncated output. Newly unlocked tools become available on the next request only.
 
-The model loop remains host-owned for now because it coordinates Codey's provider failover, context worker, tool permissions, project state, persistence, and renderer progress. The stable execution port is now defined in `execution/agent-execution.ts`; moving the full model loop behind that port is a separate follow-up. The Core does not import Electron or those application services.
+The host supplies four ports in `execution/agent-engine.ts`:
+
+- `ContextPort` builds the prompt from host history and records assistant batches and paired tool results. The desktop adapter keeps local compression, context metrics and the final-request warning here.
+- `ModelPort` returns text, calls and an optional incomplete flag. The desktop adapter handles streaming, provider retries, failover, attempt charges and token reservations inside a logical request.
+- `ToolPort` supplies definitions, names, execution and optional journal callbacks. The adapter owns specific tool implementations, approvals, child report paging and progress cards. Tool failures can be reported to the model; journal failures stop the round.
+- `CheckpointPort` saves state before each request, before dispatching an accepted batch and after each completed tool. A failed checkpoint stops execution without retrying side effects.
+
+Pass the kernel's `root` or the scope supplied by `AgentExecutionPort` for shared budgets and permission checks. The desktop's legacy unscoped path has only local limits. Ports must honor `step.signal` and drain required writes before returning. The engine pairs outstanding calls on interruption, returns completed or incomplete text to the caller, and throws on terminal failure. The caller records the final reply and owns scope termination: the desktop run owner for the root, the orchestrator for each child.
+
+`src/main/agent.ts` adapts both root and child `develop()` calls to this loop. `src/main/parallel-agents.ts` supplies the outer `AgentExecutionPort` to the orchestrator, mapping each child result to a report and artifacts. Neither Core execution module imports the desktop adapters.
 
 ## Verification
 
-Core runtime, scheduler, event bus, artifact registry, and orchestration are covered by plain Vitest tests. The desktop adapter is additionally covered by the existing `parallel-agents` suite and the normal TypeScript/Electron build.
+Run `pnpm test tests/agent-engine.test.ts tests/core-kernel.test.ts` for headless coverage. The execution test runs a root and two children with simulated model and tool ports, registers both reports, and uses the last shared request for synthesis. `tests/task-run-agent.test.ts` and `tests/parallel-agents.test.ts` exercise the desktop adapters.

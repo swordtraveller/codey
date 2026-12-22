@@ -1,3 +1,4 @@
+import { executionSignal, runAgentLoop, type AgentStep, type ToolPort } from '../core/execution/agent-engine'
 import type { AgentScope } from '../core/runtime/agent-runtime'
 import type { ParallelAgents } from './parallel-agents'
 import { abortable, readResponseText } from './abortable'
@@ -213,11 +214,6 @@ function abortError(): Error {
   const error = new Error('Operation stopped')
   error.name = 'AbortError'
   return error
-}
-
-function executionSignal(signal?: AbortSignal, agent?: AgentScope): AbortSignal | undefined {
-  if (!agent || signal === agent.signal) return signal
-  return signal ? AbortSignal.any([signal, agent.signal]) : agent.signal
 }
 
 function throwIfAborted(signal?: AbortSignal): void {
@@ -884,7 +880,6 @@ export async function develop(
   }
 
   const agent = runtime?.agent
-  if (runtime && agent) runtime = { ...runtime, signal: executionSignal(runtime.signal, agent) }
   const writtenFiles: string[] = []
   // Live set of unlocked toolsets: find_hidden_toolset adds keywords at tool
   // runtime; the tool list is rebuilt for every model request so unlocked
@@ -917,7 +912,7 @@ export async function develop(
     ...externalToolProviders.flatMap((provider) => provider.tools),
     ...(parallel?.tools() ?? []),
     ...createAgentTools(project, networkAccessEnabled, runtime?.commandExecution, runtime?.shellDetection, [...unlockedToolsets]),
-  ].filter(tool => !agent || agent.allowsTool(toolName(tool)))
+  ]
   if (!child) await detectProjectFolders(project.folders)
   const systemMessage: ContextMessage = child ? {
     id: randomUUID(), role: 'system', createdAt: new Date().toISOString(),
@@ -955,483 +950,337 @@ export async function develop(
     exhaustedModels: new Map(),
   }
 
-  // Set when a response is rejected for exceeding the per-request tool-call
-  // limit; cleared once a later request succeeds, so only a terminal
-  // overflow (no requests left) is reported as such.
-  let lastOverflowCount = 0
   const contextWorker = new ContextWorkerClient()
 
-  try {
-    for (let requestIndex = 0; requestIndex < agentLimits.modelRequestsPerRound; requestIndex += 1) {
-      parallel?.finishPending()
-      throwIfAborted(runtime?.signal)
-      await runtime?.onCheckpoint?.(toStoredMessages(history), failoverState.currentModelId)
-      // Budget warning: when the round is down to its last model request,
-      // force a text-only wrap-up. The warning rides as a separate system
-      // message at the END of the request sequence (recency beats system-
-      // header placement for instruction following); any tool-call response
-      // on the last request is rejected without execution (handled below),
-      // so the round always ends with a resumable text summary.
-      const localRemaining = agentLimits.modelRequestsPerRound - requestIndex
-      const requestsRemaining = Math.min(localRemaining, agent?.beginRequest() ?? localRemaining)
-      const isFinalRequest = requestsRemaining <= 1
-      // Take a fresh capability snapshot after charging this request. It must
-      // remain stable until every tool call in this response is processed.
-      const tools = buildTools()
-      const budgetWarningMessage: ContextMessage | null = isFinalRequest
-        ? {
-            id: `budget-warning-${requestIndex}`,
-            createdAt: new Date().toISOString(),
-            role: 'system',
-            content: [
-              '[Budget warning] THIS IS THE LAST MODEL REQUEST OF THIS ROUND. Rules:',
-              '1. Do NOT call any tools — a tool-call response will be discarded without execution.',
-              '2. Respond with TEXT ONLY:',
-              '   - state whether the original task is complete;',
-              '   - if complete: give the final answer now;',
-              '   - if incomplete: summarize concrete progress (files changed, findings, verification status) and list the next steps so the work can resume cleanly in a new round.',
-            ].join('\n'),
-          }
-        : null
-      const preparationStartedAt = isPerformanceTracingEnabled() ? performance.now() : 0
-      const tracePreparation = <T>(phase: string, operation: () => T, countTokens = false): T => traceSynchronousOperation({
-        traceId: runtime?.traceId ?? 'unknown', scope: 'agent', phase,
-        projectId: runtime?.projectId, conversationId: runtime?.conversationId,
-        data: { requestIndex, historyMessages: history.length },
-      }, operation, countTokens)
-      const activeHistory = history.filter((message) => !message.id || !coldMessageIds.has(message.id))
-      const systemMessages = child ? [systemMessage] : withHotLongTerm(systemMessage, hotLongTerm.getContent(), hotLongTermConfig)
-      const contextManageStartedAt = performance.now()
-      const workerInput: ContextWorkerInput = {
-        messages: budgetWarningMessage
-          ? [...systemMessages, ...activeHistory, budgetWarningMessage]
-          : [...systemMessages, ...activeHistory],
-        tools, modelConfig: config, contextConfig,
-        runtime: {
-          allowCustomStrategy: runtime?.allowCustomStrategy,
-          latestUserMessageId: runtime?.latestUserMessageId,
-          roundId: runtime?.roundId,
-          roundCount: runtime?.roundCount,
-        },
-        snapshot: onContextSnapshot ? { requestId: randomUUID(), roundId: runtime?.roundId ?? randomUUID(), roundCount: runtime?.roundCount ?? 0 } : undefined,
-        diagnostics: isPerformanceTracingEnabled(),
-      }
-      const prepared = await contextWorker.run(workerInput, runtime?.signal)
-      throwIfAborted(runtime?.signal)
-      const managed = prepared.managed
-      for (const timing of prepared.timings) {
-        const { stages = {}, ...tokens } = timing.diagnostics ?? {}
-        recordPerformanceTrace({
-          traceId: runtime?.traceId ?? 'unknown', scope: 'agent', phase: timing.phase,
-          projectId: runtime?.projectId, conversationId: runtime?.conversationId,
-          durationMs: timing.durationMs,
-          data: { requestIndex, execution: 'worker', ...tokens,
-            ...Object.fromEntries(Object.entries(stages).map(([phase, duration]) => ['stage_' + phase + 'Ms', duration])) },
-        })
-      }
+  // Context strategy and metadata stay with the host. Core decides when a new
+  // prompt is needed and whether this is the text-only wrap-up request.
+  async function prepare({ requestIndex, isFinalRequest, tools, signal }: AgentStep<object>): Promise<ContextResult> {
+    const budgetWarningMessage: ContextMessage | null = isFinalRequest
+      ? {
+          id: `budget-warning-${requestIndex}`,
+          createdAt: new Date().toISOString(),
+          role: 'system',
+          content: [
+            '[Budget warning] THIS IS THE LAST MODEL REQUEST OF THIS ROUND. Rules:',
+            '1. Do NOT call any tools — a tool-call response will be discarded without execution.',
+            '2. Respond with TEXT ONLY:',
+            '   - state whether the original task is complete;',
+            '   - if complete: give the final answer now;',
+            '   - if incomplete: summarize concrete progress (files changed, findings, verification status) and list the next steps so the work can resume cleanly in a new round.',
+          ].join('\n'),
+        }
+      : null
+    const preparationStartedAt = isPerformanceTracingEnabled() ? performance.now() : 0
+    const tracePreparation = <T>(phase: string, operation: () => T, countTokens = false): T => traceSynchronousOperation({
+      traceId: runtime?.traceId ?? 'unknown', scope: 'agent', phase,
+      projectId: runtime?.projectId, conversationId: runtime?.conversationId,
+      data: { requestIndex, historyMessages: history.length },
+    }, operation, countTokens)
+    const activeHistory = history.filter((message) => !message.id || !coldMessageIds.has(message.id))
+    const systemMessages = child ? [systemMessage] : withHotLongTerm(systemMessage, hotLongTerm.getContent(), hotLongTermConfig)
+    const contextManageStartedAt = performance.now()
+    const workerInput: ContextWorkerInput = {
+      messages: budgetWarningMessage
+        ? [...systemMessages, ...activeHistory, budgetWarningMessage]
+        : [...systemMessages, ...activeHistory],
+      tools, modelConfig: config, contextConfig,
+      runtime: {
+        allowCustomStrategy: runtime?.allowCustomStrategy,
+        latestUserMessageId: runtime?.latestUserMessageId,
+        roundId: runtime?.roundId,
+        roundCount: runtime?.roundCount,
+      },
+      snapshot: onContextSnapshot ? { requestId: randomUUID(), roundId: runtime?.roundId ?? randomUUID(), roundCount: runtime?.roundCount ?? 0 } : undefined,
+      diagnostics: isPerformanceTracingEnabled(),
+    }
+    const prepared = await contextWorker.run(workerInput, signal)
+    throwIfAborted(signal)
+    const managed = prepared.managed
+    for (const timing of prepared.timings) {
+      const { stages = {}, ...tokens } = timing.diagnostics ?? {}
       recordPerformanceTrace({
-        traceId: runtime?.traceId ?? 'unknown', scope: 'agent', phase: 'context-worker-prepare',
+        traceId: runtime?.traceId ?? 'unknown', scope: 'agent', phase: timing.phase,
         projectId: runtime?.projectId, conversationId: runtime?.conversationId,
-        durationMs: performance.now() - contextManageStartedAt,
-        data: {
-          requestIndex,
-          roundCount: runtime?.roundCount ?? 0,
-          execution: 'worker',
-          inputMessages: workerInput.messages.length,
-          outputMessages: managed.messages.length,
-          outputTokens: managed.metrics.compressedTokens,
+        durationMs: timing.durationMs,
+        data: { requestIndex, execution: 'worker', ...tokens,
+          ...Object.fromEntries(Object.entries(stages).map(([phase, duration]) => ['stage_' + phase + 'Ms', duration])) },
+      })
+    }
+    recordPerformanceTrace({
+      traceId: runtime?.traceId ?? 'unknown', scope: 'agent', phase: 'context-worker-prepare',
+      projectId: runtime?.projectId, conversationId: runtime?.conversationId,
+      durationMs: performance.now() - contextManageStartedAt,
+      data: {
+        requestIndex,
+        roundCount: runtime?.roundCount ?? 0,
+        execution: 'worker',
+        inputMessages: workerInput.messages.length,
+        outputMessages: managed.messages.length,
+        outputTokens: managed.metrics.compressedTokens,
+      },
+    })
+    if ((!runtime?.allowCustomStrategy || !contextConfig.customStrategyEnabled || !contextConfig.customStrategyScript?.trim()) &&
+      runtime?.latestUserMessageId && !managed.messages.some((message) =>
+        message.id === runtime.latestUserMessageId && message.role === 'user'
+      )) {
+      throw new Error('Latest user message is missing from the Hot prompt')
+    }
+    tracePreparation('context-metadata-writeback', () => {
+      const historyById = new Map(history.map((message) => [message.id, message]))
+      for (const message of [...managed.messages, ...managed.warmMessages]) {
+        const stored = historyById.get(message.id)
+        if (!stored) continue
+        stored.contextLayer = message.contextLayer
+        stored.contextRegion = message.contextRegion
+        stored.contextSource = message.contextSource
+        stored.pinnedToHot = message.pinnedToHot
+        stored.representation = message.representation
+        stored.truthRefs = message.truthRefs
+        stored.lastAccessedAt = message.lastAccessedAt
+        stored.enteredHotAt = message.enteredHotAt
+        stored.reuseCount = message.reuseCount
+      }
+    })
+    tracePreparation('context-summary-merge', () => {
+      const summaryIds = new Set(summaryArtifacts.map((summary) => summary.id))
+      for (const summary of managed.summaryArtifacts) {
+        if (!summaryIds.has(summary.id)) {
+          summaryArtifacts.push(summary)
+          summaryIds.add(summary.id)
+        }
+        for (const id of summary.sourceMessageIds) coldMessageIds.add(id)
+      }
+    })
+    tracePreparation('context-snapshot', () => {
+      if (prepared.snapshot) onContextSnapshot?.(managed, requestIndex, prepared.snapshot)
+    })
+    throwIfAborted(signal)
+    context = mergeContextMetrics(context, managed.metrics)
+    const methods = [
+      managed.metrics.layered && managed.metrics.compressedTokens < managed.metrics.originalTokens && 'layered',
+      managed.metrics.recalled && 'cold recall',
+      managed.metrics.filtered && 'filter',
+      managed.metrics.rewritten && 'rewrite',
+      managed.metrics.truncated && 'truncate',
+    ].filter((method): method is string => Boolean(method))
+    if (managed.overflow) {
+      const messages = {
+        latest_user_too_large: 'The latest user message is too large for the available Hot context budget. Shorten the message or increase the model context window.',
+        pinned_hot_overflow: 'Pinned Hot messages leave insufficient input capacity. Unpin lower-priority messages or increase the model context window.',
+        current_round_too_large: 'The current conversation round exceeds the available Hot context budget. Start a new round with a shorter request or increase the model context window.',
+        hot_overflow: 'Hot context exceeds the available input budget. Demote Hot messages or increase the model context window.',
+      } as const
+      throw new Error(messages[managed.overflow.reason])
+    }
+    if (managed.metrics.compressedTokens >= managed.metrics.modelMaxContext) {
+      throw new Error('The prepared model input exceeds the model context window. Reduce Hot content or increase the model context window.')
+    }
+    if (methods.length > 0) {
+      const compressionItem: DevelopmentTimelineItem = {
+        type: 'compression',
+        compression: {
+          originalTokens: managed.metrics.originalTokens,
+          compressedTokens: managed.metrics.compressedTokens,
+          compressionRatio: managed.metrics.compressionRatio,
+          method: methods.join(', '),
         },
-      })
-      if ((!runtime?.allowCustomStrategy || !contextConfig.customStrategyEnabled || !contextConfig.customStrategyScript?.trim()) &&
-        runtime?.latestUserMessageId && !managed.messages.some((message) =>
-          message.id === runtime.latestUserMessageId && message.role === 'user'
-        )) {
-        throw new Error('Latest user message is missing from the Hot prompt')
       }
-      tracePreparation('context-metadata-writeback', () => {
-        const historyById = new Map(history.map((message) => [message.id, message]))
-        for (const message of [...managed.messages, ...managed.warmMessages]) {
-          const stored = historyById.get(message.id)
-          if (!stored) continue
-          stored.contextLayer = message.contextLayer
-          stored.contextRegion = message.contextRegion
-          stored.contextSource = message.contextSource
-          stored.pinnedToHot = message.pinnedToHot
-          stored.representation = message.representation
-          stored.truthRefs = message.truthRefs
-          stored.lastAccessedAt = message.lastAccessedAt
-          stored.enteredHotAt = message.enteredHotAt
-          stored.reuseCount = message.reuseCount
+      timeline.push(compressionItem)
+      onProgress?.({ type: 'append', items: [compressionItem] })
+    }
+    if (isPerformanceTracingEnabled()) recordPerformanceTrace({
+      traceId: runtime?.traceId ?? 'unknown', scope: 'agent', phase: 'context-ready',
+      projectId: runtime?.projectId, conversationId: runtime?.conversationId,
+      durationMs: performance.now() - preparationStartedAt,
+      data: { requestIndex, hotMessages: managed.messages.length, warmMessages: managed.warmMessages.length,
+        summaryArtifacts: managed.summaryArtifacts.length, preparedInputTokens: managed.metrics.compressedTokens },
+    })
+    return managed
+  }
+
+  const commitPartial = (content?: string | null): void => {
+    parallel?.finishPending()
+    if (content) {
+      const item: DevelopmentTimelineItem = { type: 'block', block: { type: 'content', content } }
+      timeline.push(item)
+      history.push({ role: 'assistant', content, id: randomUUID(), createdAt: new Date().toISOString() })
+      onProgress?.({ type: 'commit-stream', items: [item] })
+    } else onProgress?.({ type: 'clear-stream' })
+  }
+
+  async function model(managed: ContextResult, { requestIndex, tools, signal, isRegistered }: AgentStep<object>) {
+    let response: ChatResponse
+    try {
+      response = await requestCompletion(config, managed.messages, tools, (message) => {
+        for (const call of message.tool_calls ?? []) {
+          if (isRegistered(call.function.name)) parallel?.prepare(call)
         }
-      })
-      tracePreparation('context-summary-merge', () => {
-        const summaryIds = new Set(summaryArtifacts.map((summary) => summary.id))
-        for (const summary of managed.summaryArtifacts) {
-          if (!summaryIds.has(summary.id)) {
-            summaryArtifacts.push(summary)
-            summaryIds.add(summary.id)
-          }
-          for (const id of summary.sourceMessageIds) coldMessageIds.add(id)
-        }
-      })
-      tracePreparation('context-snapshot', () => {
-        if (prepared.snapshot) onContextSnapshot?.(managed, requestIndex, prepared.snapshot)
-      })
-      throwIfAborted(runtime?.signal)
-      const requestMessages = managed.messages
-      context = mergeContextMetrics(context, managed.metrics)
-      const methods = [
-        managed.metrics.layered && managed.metrics.compressedTokens < managed.metrics.originalTokens && 'layered',
-        managed.metrics.recalled && 'cold recall',
-        managed.metrics.filtered && 'filter',
-        managed.metrics.rewritten && 'rewrite',
-        managed.metrics.truncated && 'truncate',
-      ].filter((method): method is string => Boolean(method))
-      if (managed.overflow) {
-        const messages = {
-          latest_user_too_large: 'The latest user message is too large for the available Hot context budget. Shorten the message or increase the model context window.',
-          pinned_hot_overflow: 'Pinned Hot messages leave insufficient input capacity. Unpin lower-priority messages or increase the model context window.',
-          current_round_too_large: 'The current conversation round exceeds the available Hot context budget. Start a new round with a shorter request or increase the model context window.',
-          hot_overflow: 'Hot context exceeds the available input budget. Demote Hot messages or increase the model context window.',
-        } as const
-        throw new Error(messages[managed.overflow.reason])
-      }
-      if (managed.metrics.compressedTokens >= managed.metrics.modelMaxContext) {
-        throw new Error('The prepared model input exceeds the model context window. Reduce Hot content or increase the model context window.')
-      }
-      if (methods.length > 0) {
-        const compressionItem: DevelopmentTimelineItem = {
-          type: 'compression',
-          compression: {
-            originalTokens: managed.metrics.originalTokens,
-            compressedTokens: managed.metrics.compressedTokens,
-            compressionRatio: managed.metrics.compressionRatio,
-            method: methods.join(', '),
-          },
-        }
-        timeline.push(compressionItem)
-        onProgress?.({ type: 'append', items: [compressionItem] })
-      }
-      if (isPerformanceTracingEnabled()) recordPerformanceTrace({
-        traceId: runtime?.traceId ?? 'unknown', scope: 'agent', phase: 'context-ready',
-        projectId: runtime?.projectId, conversationId: runtime?.conversationId,
-        durationMs: performance.now() - preparationStartedAt,
-        data: { requestIndex, hotMessages: managed.messages.length, warmMessages: managed.warmMessages.length,
-          summaryArtifacts: managed.summaryArtifacts.length, preparedInputTokens: managed.metrics.compressedTokens },
-      })
-      // A hidden tool unlocked mid-batch is not authorized until the next request.
-      const registered = new Set(tools.map(toolName).filter(Boolean))
-      const commitPartial = (content?: string | null): void => {
+        onProgress?.({ type: 'replace-stream', blocks: toMessageBlocks(message) })
+      }, signal, { ...runtime, requestIndex, failoverState, inputTokens: managed.metrics.compressedTokens }, (providerName, modelName) => {
+        if (runtime?.commandRuntime) runtime.commandRuntime.sessionModelName = modelName
+        onProgress?.({ type: 'model-changed', providerName, modelName })
+      }, (event) => {
         parallel?.finishPending()
-        if (content) {
-          const item: DevelopmentTimelineItem = { type: 'block', block: { type: 'content', content } }
-          timeline.push(item)
-          history.push({ role: 'assistant', content, id: randomUUID(), createdAt: new Date().toISOString() })
-          onProgress?.({ type: 'commit-stream', items: [item] })
-        } else onProgress?.({ type: 'clear-stream' })
-      }
-      let response: ChatResponse
-      try {
-          response = await requestCompletion(config, requestMessages, tools, (message) => {
-            for (const call of message.tool_calls ?? []) {
-              if (registered.has(call.function.name)) parallel?.prepare(call)
-            }
-            onProgress?.({ type: 'replace-stream', blocks: toMessageBlocks(message) })
-          }, runtime?.signal, { ...runtime, requestIndex, failoverState, inputTokens: managed.metrics.compressedTokens }, (providerName, modelName) => {
-            if (runtime?.commandRuntime) runtime.commandRuntime.sessionModelName = modelName
-            onProgress?.({ type: 'model-changed', providerName, modelName })
-          }, (event) => {
-            parallel?.finishPending()
-            onProgress?.({ type: 'clear-stream' })
-            const item: DevelopmentTimelineItem = { type: 'model-request', event }
-            timeline.push(item)
-            onProgress?.({ type: 'append', items: [item] })
-          })
-      } catch (error) {
-        const partial = error instanceof Error ? (error as CompletionError).partial : undefined
-        commitPartial(partial?.content)
-        if (runtime?.signal?.aborted) throw error
-        const message = error instanceof Error ? error.message : 'Request failed'
-        throw new Error(message)
-      }
-      throwIfAborted(runtime?.signal)
-      const message = response.choices?.[0]?.message
-      if (!message) {
-        throw new Error('The model returned an empty response')
-      }
-
-      if (response.choices?.[0]?.finish_reason === 'length') {
-        // Do not execute a possibly incomplete tool batch. Preserve generated text as partial evidence.
-        commitPartial(message.content)
-        return { writtenFiles, agentMessages: toStoredMessages(history), timeline, summaryArtifacts, context,
-          lastUsedModelId: failoverState.currentModelId, incompleteOutput: true, error: 'Model output limit reached; response incomplete' }
-      }
-      const toolCalls = message.tool_calls ?? []
-      if (isFinalRequest && toolCalls.length > 0) {
-        // Last-request guard: the budget warning forbade tool calls; enforce
-        // it. Reject the batch with a corrective note so the model answers in
-        // text on what is now an exhausted round (this response is kept for
-        // the record but consumes no further requests — the loop exits below).
-        history.push({
-          role: 'assistant',
-          content: message.content ?? null,
-          tool_calls: toolCalls,
-          id: randomUUID(),
-          createdAt: new Date().toISOString(),
-          representation: 'original',
-          contextSource: 'live',
-        })
-        const guardNote = 'Tool calls are not allowed on the final model request of a round. The round budget is now exhausted. Respond with a text-only wrap-up: whether the task is complete, concrete progress so far (files changed, findings, verification status), and the next steps to resume in a new round.'
-        for (const toolCall of toolCalls) {
-          history.push({
-            role: 'tool',
-            tool_call_id: toolCall.id,
-            content: guardNote,
-            id: randomUUID(),
-            createdAt: new Date().toISOString(),
-            representation: 'original',
-            contextSource: 'live',
-          })
-        }
-        // Terminate the round with the standard quota error; the tool results
-        // above keep the protocol intact for the next round's continuation.
-        throw new Error('The conversation round exceeded the configured model-request limit. The final response attempted tool calls; they were rejected. Ask the model to continue to resume from the recorded progress.')
-      }
-      if (toolCalls.length > agentLimits.toolCallsPerRequest) {
-        // Overflow recovery: reject the whole batch with a correction instruction
-        // instead of aborting the round. The assistant message with its
-        // tool_calls enters history first (protocol: every tool_call needs a
-        // tool result), then each call is answered with the rejection note.
-        // The follow-up request consumes one request from the same budget
-        // (the budget warning, when active, is injected alongside).
-        lastOverflowCount = toolCalls.length
-        history.push({
-          role: 'assistant',
-          content: message.content ?? null,
-          tool_calls: toolCalls,
-          id: randomUUID(),
-          createdAt: new Date().toISOString(),
-          representation: 'original',
-          contextSource: 'live',
-        })
-        const overflowNote = `The previous response contained ${toolCalls.length} tool calls, exceeding the per-request limit of ${agentLimits.toolCallsPerRequest}. None of them were executed. Respond again with at most ${agentLimits.toolCallsPerRequest} tool calls: keep only the most essential ones and defer the rest to later requests.`
-        for (const toolCall of toolCalls) {
-          history.push({
-            role: 'tool',
-            tool_call_id: toolCall.id,
-            content: overflowNote,
-            id: randomUUID(),
-            createdAt: new Date().toISOString(),
-            representation: 'original',
-            contextSource: 'live',
-          })
-        }
-        continue
-      }
-      lastOverflowCount = 0
-      if (toolCalls.length === 0) {
-        const reply = message.content?.trim()
-        if (!reply) {
-          throw new Error('The model returned an empty response')
-        }
-        const block = { type: 'content' as const, content: reply }
-        const item = { type: 'block' as const, block }
+        onProgress?.({ type: 'clear-stream' })
+        const item: DevelopmentTimelineItem = { type: 'model-request', event }
         timeline.push(item)
-        onProgress?.({ type: 'commit-stream', items: [item] })
-        history.push({ role: 'assistant', content: reply, id: randomUUID(), createdAt: new Date().toISOString() })
-        return {
-          writtenFiles,
-          agentMessages: toStoredMessages(history),
-          context,
-          timeline,
-          summaryArtifacts,
-          lastUsedModelId: failoverState.currentModelId,
-        }
-      }
-
-      for (const call of toolCalls) {
-        if (registered.has(call.function.name)) parallel?.prepare(call)
-      }
-      const responseBlocks = toMessageBlocks(message)
-      const responseItems = responseBlocks.map((block) => ({ type: 'block' as const, block }))
-      timeline.push(...responseItems)
-      onProgress?.({ type: 'commit-stream', items: responseItems })
-      history.push({
-        role: 'assistant',
-        content: message.content ?? null,
-        tool_calls: toolCalls,
-        id: randomUUID(),
-        createdAt: new Date().toISOString(),
-        representation: 'original',
-        contextSource: 'live',
+        onProgress?.({ type: 'append', items: [item] })
       })
-      await runtime?.onCheckpoint?.(toStoredMessages(history), failoverState.currentModelId)
-      for (let index = 0; index < toolCalls.length; index += 1) {
-        const toolCall = toolCalls[index]
-        let readPath: string | undefined
-        if (child && ['file_read', 'project_tree', 'directory_list'].includes(toolCall.function.name)) {
-          try {
-            const path = JSON.parse(toolCall.function.arguments)?.path
-            if (typeof path === 'string') readPath = path.slice(0, 512)
-          } catch { /* The normal tool validator handles malformed arguments. */ }
-        }
-        await runtime?.onRunEvent?.({ type: 'tool-call', toolCallId: toolCall.id, name: toolCall.function.name, phase: 'started', path: readPath })
-        let content: string
-        let isError = false
-        // Review trail for the tool-call card: run_command reports its real
-        // chain via onReviewTrail; every other tool is allowed by default.
-        let reviewSteps: CommandReviewStep[] | undefined
-        // Live review streaming: each reviewer verdict updates the card as it
-        // happens (e.g. while the manual-confirmation dialog is pending).
-        const liveReviewSteps: CommandReviewStep[] = []
-        const reviewWrites: Promise<void>[] = []
-        const reviewWriteErrors: unknown[] = []
-        const recordReviewEvent = (event: RunEventPayload): void => {
-          const write = runtime?.onRunEvent?.(event)
-          if (write) reviewWrites.push(write.catch(error => { reviewWriteErrors.push(error) }))
-        }
-        const commandRuntimeWithSteps: CommandExecutorRuntime | undefined = toolCall.function.name === 'command_run' && runtime?.commandRuntime
-          ? {
-              ...runtime.commandRuntime,
-              onAuditModelEvent: recordReviewEvent,
-              onReviewStep: (step: CommandReviewStep): void => {
-                if (runtime?.signal?.aborted) return
-                liveReviewSteps.push(step)
-                recordReviewEvent({ type: 'approval', toolCallId: toolCall.id,
-                  stage: step.stage, outcome: step.outcome, detail: step.detail })
-                onProgress?.({ type: 'update-tool-review', toolCallId: toolCall.id, step })
-              },
-            }
-          : runtime?.commandRuntime
+    } catch (error) {
+      const partial = error instanceof Error ? (error as CompletionError).partial : undefined
+      commitPartial(partial?.content)
+      throw error
+    }
+    const choice = response.choices?.[0]
+    if (!choice?.message) throw new Error('The model returned an empty response')
+    return { text: choice.message.content, calls: choice.message.tool_calls, incomplete: choice.finish_reason === 'length' }
+  }
+
+  // Calls are serial within an assistant message. Drain approval writes before
+  // closing each call, outside the engine's recoverable tool-error boundary.
+  const reviewWrites: Promise<void>[] = []
+  const reviewWriteErrors: unknown[] = []
+  const tools: ToolPort<object, ToolCall> = {
+    list: buildTools,
+    name: toolName,
+    callName: call => call.function.name,
+    formatError: error => truncateOutput(`Error: ${error instanceof Error ? error.message : 'Tool failed'}`),
+    async started(toolCall) {
+      let readPath: string | undefined
+      if (child && ['file_read', 'project_tree', 'directory_list'].includes(toolCall.function.name)) {
         try {
-          throwIfAborted(runtime?.signal)
-          agent?.chargeTool(toolCall.function.name, registered)
-          // A trusted batch drains child journal writes even on cancellation.
-          const providerResult = parallel && (toolCall.function.name === parallel.name || toolCall.function.name === parallel.readerName)
-            ? await parallel.execute(toolCall, failoverState.currentModelId)
-            : await abortable(executeAgentToolProviders(externalToolProviders, toolCall, runtime?.signal), runtime?.signal)
-          throwIfAborted(runtime?.signal)
-          content = providerResult ?? await abortable(runAgentTool(
-            project,
-            toolCall,
-            writtenFiles,
-            {
-              conversationId: runtime?.conversationId ?? 'unknown',
-              signal: runtime?.signal,
-              onToolsetUnlocked: (keyword: string): void => {
-                // The next request rebuilds its tool list from the updated set.
-                if (runtime?.signal?.aborted) return
-                unlockedToolsets.add(keyword)
-                runtime?.onToolsetUnlocked?.(keyword)
-              },
-              onReviewTrail: (toolCallId: string, steps: CommandReviewStep[]): void => {
-                if (toolCallId === toolCall.id) reviewSteps = steps
-              },
+          const path = JSON.parse(toolCall.function.arguments)?.path
+          if (typeof path === 'string') readPath = path.slice(0, 512)
+        } catch { /* The normal tool validator handles malformed arguments. */ }
+      }
+      await runtime?.onRunEvent?.({ type: 'tool-call', toolCallId: toolCall.id, name: toolCall.function.name, phase: 'started', path: readPath })
+    },
+    async execute(toolCall, { signal }) {
+      // Review trail for the tool-call card: run_command reports its real
+      // chain via onReviewTrail; every other tool is allowed by default.
+      let reviewSteps: CommandReviewStep[] | undefined
+      // Live review streaming: each reviewer verdict updates the card as it
+      // happens (e.g. while the manual-confirmation dialog is pending).
+      const liveReviewSteps: CommandReviewStep[] = []
+      const recordReviewEvent = (event: RunEventPayload): void => {
+        const write = runtime?.onRunEvent?.(event)
+        if (write) reviewWrites.push(write.catch(error => { reviewWriteErrors.push(error) }))
+      }
+      const commandRuntimeWithSteps: CommandExecutorRuntime | undefined = toolCall.function.name === 'command_run' && runtime?.commandRuntime
+        ? {
+            ...runtime.commandRuntime,
+            onAuditModelEvent: recordReviewEvent,
+            onReviewStep: (step: CommandReviewStep): void => {
+              if (signal?.aborted) return
+              liveReviewSteps.push(step)
+              recordReviewEvent({ type: 'approval', toolCallId: toolCall.id,
+                stage: step.stage, outcome: step.outcome, detail: step.detail })
+              onProgress?.({ type: 'update-tool-review', toolCallId: toolCall.id, step })
             },
-            networkAccessEnabled,
-            runtime?.commandExecution,
-            commandRuntimeWithSteps,
-          ), runtime?.signal)
-          isError = toolResultHasFailure(content)
-        } catch (error) {
-          if (runtime?.signal?.aborted) {
-            for (const pending of toolCalls.slice(index)) {
-              const stoppedContent = interruptionMessage(agent)
-              history.push({
-                role: 'tool',
-                tool_call_id: pending.id,
-                content: stoppedContent,
-                id: randomUUID(),
-                createdAt: new Date().toISOString(),
-                representation: 'original',
-                contextSource: 'live',
-              })
-              updateToolCallResult(timeline, pending.id, stoppedContent, true)
-              onProgress?.({
-                type: 'update-tool-result',
-                toolCallId: pending.id,
-                result: stoppedContent,
-                resultError: true,
-              })
-            }
-            await Promise.all(reviewWrites)
-            if (reviewWriteErrors.length) throw reviewWriteErrors[0]
-            await runtime?.onRunEvent?.({ type: 'tool-call', toolCallId: toolCall.id,
-              name: toolCall.function.name, phase: 'finished', failed: true, cancelled: true })
-            if (toolCall.function.name === 'node_validate') {
-              await runtime?.onRunEvent?.({ type: 'validation', toolCallId: toolCall.id, status: 'cancelled' })
-            }
-            throw error
           }
-          content = truncateOutput(`Error: ${error instanceof Error ? error.message : 'Tool failed'}`)
-          isError = true
+        : runtime?.commandRuntime
+      try {
+        // A trusted batch drains child journal writes even on cancellation.
+        const providerResult = parallel && (toolCall.function.name === parallel.name || toolCall.function.name === parallel.readerName)
+          ? await parallel.execute(toolCall, failoverState.currentModelId)
+          : await abortable(executeAgentToolProviders(externalToolProviders, toolCall, signal), signal)
+        throwIfAborted(signal)
+        const content = providerResult ?? await abortable(runAgentTool(
+          project,
+          toolCall,
+          writtenFiles,
+          {
+            conversationId: runtime?.conversationId ?? 'unknown',
+            signal,
+            onToolsetUnlocked: (keyword: string): void => {
+              // The next request rebuilds its tool list from the updated set.
+              if (signal?.aborted) return
+              unlockedToolsets.add(keyword)
+              runtime?.onToolsetUnlocked?.(keyword)
+            },
+            onReviewTrail: (toolCallId: string, steps: CommandReviewStep[]): void => {
+              if (toolCallId === toolCall.id) reviewSteps = steps
+            },
+          },
+          networkAccessEnabled,
+          runtime?.commandExecution,
+          commandRuntimeWithSteps,
+        ), signal)
+        return { content, failed: toolResultHasFailure(content) }
+      } finally {
+        if (!signal?.aborted) {
+          const steps = reviewSteps ?? (liveReviewSteps.length ? liveReviewSteps : undefined)
+          updateToolCallReview(timeline, toolCall.id, steps ?? (toolCall.function.name === 'command_run'
+            ? undefined : [{ stage: 'rules', outcome: 'pass', detail: 'allowed by default (no review chain for this tool)' }]))
         }
-        // The approval callbacks are synchronous; drain durable writes before closing this call.
-        await Promise.all(reviewWrites)
-        if (reviewWriteErrors.length) throw reviewWriteErrors[0]
-        await runtime?.onRunEvent?.({ type: 'tool-call', toolCallId: toolCall.id,
-          name: toolCall.function.name, phase: 'finished', failed: isError })
-        if (toolCall.function.name === 'node_validate') {
-          let status = 'error'
+      }
+    },
+    async finished(toolCall, outcome) {
+      await Promise.all(reviewWrites.splice(0))
+      if (reviewWriteErrors.length) throw reviewWriteErrors[0]
+      const cancelled = outcome.status === 'cancelled'
+      await runtime?.onRunEvent?.({ type: 'tool-call', toolCallId: toolCall.id, name: toolCall.function.name,
+        phase: 'finished', failed: outcome.status !== 'ok', ...(cancelled ? { cancelled: true } : {}) })
+      if (toolCall.function.name === 'node_validate') {
+        let status = 'error'
+        if (cancelled) status = 'cancelled'
+        else {
           try {
-            const validation = JSON.parse(content) as { status?: unknown }
+            const validation = JSON.parse(outcome.content) as { status?: unknown }
             if (typeof validation.status === 'string' && ['passed', 'failed', 'timed_out', 'cancelled'].includes(validation.status)) {
               status = validation.status
             }
           } catch { /* A tool error is not a successful validation. */ }
-          await runtime?.onRunEvent?.({ type: 'validation', toolCallId: toolCall.id, status })
         }
-        history.push({
-          role: 'tool',
-          tool_call_id: toolCall.id,
-          content,
-          id: randomUUID(),
-          createdAt: new Date().toISOString(),
-          representation: 'original',
-          contextSource: 'live',
-        })
-        updateToolCallResult(timeline, toolCall.id, content, isError)
-        updateToolCallReview(timeline, toolCall.id, reviewSteps ?? liveReviewSteps.length > 0 ? (reviewSteps ?? liveReviewSteps) : (toolCall.function.name === 'command_run' ? undefined : [{ stage: 'rules', outcome: 'pass', detail: 'allowed by default (no review chain for this tool)' }]))
-        onProgress?.({
-          type: 'update-tool-result',
-          toolCallId: toolCall.id,
-          result: content,
-          resultError: isError,
-        })
-        await runtime?.onCheckpoint?.(toStoredMessages(history), failoverState.currentModelId)
-        if (runtime?.signal?.aborted) {
-          for (const pending of toolCalls.slice(index + 1)) {
-            const stoppedContent = interruptionMessage(agent)
-            history.push({
-              role: 'tool',
-              tool_call_id: pending.id,
-              content: stoppedContent,
-              id: randomUUID(),
-              createdAt: new Date().toISOString(),
-              representation: 'original',
-              contextSource: 'live',
-            })
-            updateToolCallResult(timeline, pending.id, stoppedContent, true)
-            onProgress?.({
-              type: 'update-tool-result',
-              toolCallId: pending.id,
-              result: stoppedContent,
-              resultError: true,
-            })
-          }
-          throw abortError()
-        }
+        await runtime?.onRunEvent?.({ type: 'validation', toolCallId: toolCall.id, status })
       }
+    },
+  }
+
+  try {
+    const result = await runAgentLoop<ContextResult, object, ToolCall>({
+      agent, signal: runtime?.signal, limits: agentLimits, model, tools,
+      interruptionMessage: () => interruptionMessage(agent),
+      async checkpoint(phase) {
+        if (phase === 'before-request') parallel?.finishPending()
+        await runtime?.onCheckpoint?.(toStoredMessages(history), failoverState.currentModelId)
+      },
+      context: {
+        prepare,
+        appendBatch(content, calls, rejected, step) {
+          if (!rejected) {
+            for (const call of calls) {
+              if (step.isRegistered(call.function.name)) parallel?.prepare(call)
+            }
+            const items = toMessageBlocks({ content, tool_calls: calls }).map(block => ({ type: 'block' as const, block }))
+            timeline.push(...items)
+            onProgress?.({ type: 'commit-stream', items })
+          }
+          history.push({ role: 'assistant', content, tool_calls: calls, id: randomUUID(),
+            createdAt: new Date().toISOString(), representation: 'original', contextSource: 'live' })
+        },
+        appendResult(call, { content, status }) {
+          history.push({ role: 'tool', tool_call_id: call.id, content, id: randomUUID(),
+            createdAt: new Date().toISOString(), representation: 'original', contextSource: 'live' })
+          if (status === 'rejected') return
+          updateToolCallResult(timeline, call.id, content, status !== 'ok')
+          onProgress?.({ type: 'update-tool-result', toolCallId: call.id, result: content, resultError: status !== 'ok' })
+        },
+      },
+    })
+    if (result.status === 'incomplete') {
+      commitPartial(result.text)
+      return { writtenFiles, agentMessages: toStoredMessages(history), timeline, summaryArtifacts, context,
+        lastUsedModelId: failoverState.currentModelId, incompleteOutput: true, error: 'Model output limit reached; response incomplete' }
     }
-    // The loop ran out of requests. If the last iteration ended with a
-    // rejected tool-call overflow, the model never saw the correction —
-    // surface it instead of a generic quota error.
-    if (lastOverflowCount > 0) {
-      throw new Error(`The conversation round exceeded the configured model-request limit; the last response had ${lastOverflowCount} tool calls (limit ${agentLimits.toolCallsPerRequest}) and was rejected with no requests left to retry.`)
-    }
-    throw new Error('The conversation round exceeded the configured model-request limit')
+    const item: DevelopmentTimelineItem = { type: 'block', block: { type: 'content', content: result.text } }
+    timeline.push(item)
+    onProgress?.({ type: 'commit-stream', items: [item] })
+    history.push({ role: 'assistant', content: result.text, id: randomUUID(), createdAt: new Date().toISOString() })
+    return { writtenFiles, agentMessages: toStoredMessages(history), context, timeline, summaryArtifacts,
+      lastUsedModelId: failoverState.currentModelId }
   } catch (error) {
-    const aborted = runtime?.signal?.aborted === true
+    const aborted = runtime?.signal?.aborted === true || agent?.signal.aborted === true
     const stopped = aborted && (!agent?.signal.aborted || agent.snapshot().state === 'cancelled')
     return {
       writtenFiles,
