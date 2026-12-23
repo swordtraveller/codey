@@ -87,6 +87,17 @@ describe('Agent Runtime Kernel (plain Node, no Electron)', () => {
     expect(kernel.remaining()).toEqual({ ...options.budget, children: 0, requests: 0 })
   })
 
+  it('rejects child creation at the shared ceiling without terminating the parent', () => {
+    const kernel = createAgentRuntime({ ...options, budget: { ...options.budget, children: 1 } })
+    const child = kernel.spawn(kernel.root.agentId, { tools: [] })
+    expect(() => kernel.spawn(kernel.root.agentId, { tools: [] })).toThrow('creation budget')
+    expect(kernel.root.snapshot().state).toBe('running')
+    expect(kernel.root.beginRequest()).toBe(options.budget.requests)
+    expect(child.snapshot().state).toBe('running')
+    kernel.finish(kernel.root.agentId, 'completed')
+    expect(child.snapshot().state).toBe('parent_terminated')
+  })
+
   it('admits at most the shared number of concurrent attempts and tool calls', async () => {
     const kernel = createAgentRuntime({ ...options, budget: { ...options.budget, attempts: 2 } })
     const children = Array.from({ length: 3 }, () => kernel.spawn(kernel.root.agentId, { tools: ['read'] }))
@@ -156,5 +167,14 @@ describe('Agent Runtime Kernel (plain Node, no Electron)', () => {
     expect(() => createAgentRuntime({ ...options, maxDepth: invalid })).toThrow(RangeError)
     expect(() => createAgentRuntime({ ...options, timeoutMs: invalid })).toThrow(RangeError)
     expect(() => createAgentRuntime({ ...options, budget: { ...options.budget, attempts: invalid } })).toThrow(RangeError)
+  })
+  it('does not spend tool-call quota on rejected tool names', () => {
+    const kernel = createAgentRuntime({ ...options, tools: ['read'], budget: { ...options.budget, toolCalls: 1 } })
+    expect(() => kernel.root.chargeTool('unknown', registered)).toThrow('not permitted')
+    expect(kernel.remaining().toolCalls).toBe(1)
+    expect(() => kernel.root.chargeTool('private', registered)).toThrow('not permitted')
+    expect(kernel.remaining().toolCalls).toBe(1)
+    kernel.root.chargeTool('read', registered)
+    expect(kernel.remaining().toolCalls).toBe(0)
   })
 })

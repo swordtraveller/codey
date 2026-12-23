@@ -178,8 +178,10 @@ export function createAgentRuntime(options: AgentRuntimeOptions) {
       reserveTokens: (input: number, output: number, audit?: boolean) => reserveTokens(entry, input, output, audit),
       chargeAttempt: () => { charge(entry, 'attempts') },
       chargeTool: (name: string, registered: ReadonlySet<string>) => {
-        charge(entry, 'toolCalls')
+        // Rejected names are not legitimate tool calls and must not consume the
+        // shared admission quota. Validate first, then charge atomically.
         if (!registered.has(name) || !allowsTool(name)) throw new Error(`Tool not permitted: ${name}`)
+        charge(entry, 'toolCalls')
       },
     })
     const timer = setTimeout(() => terminate(entry, 'timeout', new Error('Agent timed out')),

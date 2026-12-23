@@ -2,6 +2,10 @@
 
 `createCodeyKernel` composes a run-scoped Agent Runtime, bounded Task Scheduler, ordered event bus, shared Artifact Registry and Agent Orchestrator. `runAgentLoop` drives one round for either the root scope or a child scope. Both are exported from `src/core/index.ts` and work in Node without Electron.
 
+## Runtime contracts
+
+The current runtime invariants, enforcement map and explicit non-goals are documented in [`core-runtime-invariants.md`](core-runtime-invariants.md).
+
 ## Execution boundary
 
 Core admits logical model requests against the scope and round budgets. It snapshots available tools for each request, asks the context and model ports for a response, and either returns text or dispatches tools in order. It rejects oversized batches as a unit, forbids tool execution on the last request, and never executes truncated output. Newly unlocked tools become available on the next request only.

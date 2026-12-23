@@ -422,7 +422,7 @@ describe('Agent kernel admissions through the execution loop', () => {
     expect(JSON.parse(fetchMock.mock.calls[0][1].body).tools).toEqual([])
     expect(execute).not.toHaveBeenCalled()
     expect(result.agentMessages.find(message => message.role === 'tool')?.content).toContain('Tool not permitted')
-    expect(kernel.remaining().toolCalls).toBe(5)
+    expect(kernel.remaining().toolCalls).toBe(6)
     kernel.finish(kernel.root.agentId, 'completed')
   })
 
