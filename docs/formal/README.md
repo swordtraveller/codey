@@ -12,8 +12,8 @@ They model a deliberately finite abstraction of the Codey Core and are checked i
 `agent-lifecycle.qnt` models the root, one child, one grandchild and one sibling. It checks the lifecycle invariants that are easiest to state independently of Electron or provider ports:
 
 - a scope must be spawned by a live parent;
-- terminal scopes do not regain a live descendant;
-- terminating a parent closes its descendants;
+- terminal scopes do not regain a live descendant or change their first terminal state;
+- terminating a parent closes only running descendants, preserving absent and already terminal scopes;
 - a child termination does not require terminating its sibling.
 
 Run the model with:

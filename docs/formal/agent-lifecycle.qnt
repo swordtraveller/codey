@@ -19,37 +19,53 @@ module agent_lifecycle {
   pure val TERMINAL = Set("completed", "failed", "cancelled", "timeout", "parent_terminated")
 
   var states: str -> str
+  // Keep the first terminal value so the model can check that terminal states
+  // are immutable, rather than merely checking that a scope stays terminal.
+  var firstTerminalState: str -> str
 
-  action init = {
-    states' = AGENTS.mapBy(agent => if (agent == "root") "running" else "absent")
-  }
+  def sealIfRunning(current, agent) =
+    if (current.get(agent) == "running") current.set(agent, "parent_terminated") else current
+
+  def closeDescendants(current, agent, finalState) =
+    if (agent == "root") {
+      sealIfRunning(
+        sealIfRunning(
+          sealIfRunning(current, "child"),
+          "grandchild",
+        ),
+        "sibling",
+      ).set("root", finalState)
+    } else if (agent == "child") {
+      sealIfRunning(current, "grandchild").set("child", finalState)
+    } else {
+      current.set(agent, finalState)
+    }
+
+  def recordFirstTerminal(currentStates, currentHistory, finishingAgent, finalState) =
+    AGENTS.mapBy(agent =>
+      if (currentHistory.get(agent) != "none") currentHistory.get(agent)
+      else if (TERMINAL.contains(currentStates.get(agent))) currentStates.get(agent)
+      else if (agent == finishingAgent) finalState
+      else if (
+        DESCENDANTS.get(finishingAgent).contains(agent) and
+        currentStates.get(agent) == "running"
+      ) "parent_terminated"
+      else "none"
+    )
 
   action spawn(parent, child) = all {
     states.get(parent) == "running",
     states.get(child) == "absent",
     CHILDREN.get(parent).contains(child),
     states' = states.set(child, "running"),
+    firstTerminalState' = firstTerminalState,
   }
-
-  // This explicit finite update avoids relying on collection folds in the
-  // executable model and keeps the state transition obvious to reviewers.
-  def closeDescendants(current, agent, finalState) =
-    if (agent == "root") {
-      current.set("root", finalState)
-        .set("child", "parent_terminated")
-        .set("grandchild", "parent_terminated")
-        .set("sibling", "parent_terminated")
-    } else if (agent == "child") {
-      current.set("child", finalState)
-        .set("grandchild", "parent_terminated")
-    } else {
-      current.set(agent, finalState)
-    }
 
   action finishAgent(agent, finalState) = all {
     states.get(agent) == "running",
     TERMINAL.contains(finalState),
     states' = closeDescendants(states, agent, finalState),
+    firstTerminalState' = recordFirstTerminal(states, firstTerminalState, agent, finalState),
   }
 
   action step = any {
@@ -62,6 +78,11 @@ module agent_lifecycle {
     finishAgent("child", "completed"),
     finishAgent("grandchild", "failed"),
     finishAgent("sibling", "timeout"),
+  }
+
+  action init = all {
+    states' = AGENTS.mapBy(agent => if (agent == "root") "running" else "absent"),
+    firstTerminalState' = AGENTS.mapBy(_ => "none"),
   }
 
   // A terminal scope never has a running descendant.
@@ -81,5 +102,13 @@ module agent_lifecycle {
   // Absent scopes cannot become terminal without first being spawned.
   val absentScopesAreNotTerminal = AGENTS.forall(agent =>
     states.get(agent) != "absent" or not(TERMINAL.contains(states.get(agent)))
+  )
+
+  // Each scope's first terminal reason is immutable. This catches completed ->
+  // parent_terminated (and every other terminal-to-terminal overwrite).
+  val terminalStatusNeverChanges = AGENTS.forall(agent =>
+    (firstTerminalState.get(agent) == "none" and not(TERMINAL.contains(states.get(agent)))) or
+      (TERMINAL.contains(firstTerminalState.get(agent)) and
+        states.get(agent) == firstTerminalState.get(agent))
   )
 }

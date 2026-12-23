@@ -9,7 +9,7 @@
     "dev": "electron-vite dev",
     "start": "electron-vite preview",
     "test": "vitest run",
-    "formal:runtime": "quint run docs/formal/agent-lifecycle.qnt --invariants noRunningDescendantOfTerminated liveTreeHasLiveParents absentScopesAreNotTerminal --max-steps 10 && quint run docs/formal/shared-budget.qnt --invariants countersNeverNegative requestsNeverExceedConfiguredBudget childSlotsNeverExceedConfiguredBudget --max-steps 10",
+    "formal:runtime": "quint run docs/formal/agent-lifecycle.qnt --invariants noRunningDescendantOfTerminated liveTreeHasLiveParents absentScopesAreNotTerminal terminalStatusNeverChanges --max-steps 10 && quint run docs/formal/shared-budget.qnt --invariants countersNeverNegative requestsNeverExceedConfiguredBudget childSlotsNeverExceedConfiguredBudget --max-steps 10",
     "test:watch": "vitest",
     "typecheck": "tsc -b --pretty false",
     "build": "pnpm typecheck && electron-vite build",
