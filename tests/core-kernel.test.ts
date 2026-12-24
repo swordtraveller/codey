@@ -116,3 +116,107 @@ describe('Codey Kernel plain-Node integration', () => {
     expect(kernel.artifacts.snapshot()).toHaveLength(1)
   })
 })
+describe('governed agent batches', () => {
+  const evidence = [{ source: 'task-result', detail: 'Reviewed the completed task result.' }] as const
+
+  it('feeds bounded revision feedback into a new agent attempt and accepts the revised result', async () => {
+    const kernel = createCodeyKernel<string>({ agent: runtime(), childTools: ['read'], maxConcurrency: 1 })
+    const feedback: Array<string | undefined> = []
+    const lifecycle: unknown[] = []
+    kernel.events.subscribe(({ event }) => { if (event.type === 'agent-finished') lifecycle.push(event) })
+    const reviewDecisions = ['revise', 'pass'] as const
+    let reviews = 0
+    const batch = await kernel.orchestrator.runBatch({
+      toolCallId: 'governed', parentAgentId: kernel.root.agentId, parentTaskId: 'task-root',
+      tasks: ['Add a health endpoint'], taskIds: ['task-governed'], timeoutMs: 10_000, metadata: undefined,
+      acceptance: {
+        maxRevisionAttempts: 1,
+        evaluate: () => ({
+          decision: reviewDecisions[reviews++], rationale: 'Review against the task goal.', evidence, risks: [],
+          ...(reviews === 1 ? { feedback: 'Add the missing integration test.' } : {}),
+        }),
+      },
+      execute: ({ attempt, acceptanceFeedback }) => {
+        feedback.push(acceptanceFeedback)
+        return Promise.resolve({ value: `attempt-${attempt}` })
+      },
+    })
+    expect(feedback).toEqual([undefined, 'Add the missing integration test.'])
+    expect(batch.results[0]).toMatchObject({ state: 'completed', attempts: 2 })
+    expect(batch.results[0].value).toMatchObject({
+      value: 'attempt-2', acceptanceReview: { decision: 'pass' },
+    })
+    expect(lifecycle).toMatchObject([
+      { state: 'completed', retrying: true, acceptanceReview: { decision: 'revise', feedback: 'Add the missing integration test.' } },
+      { state: 'completed', acceptanceReview: { decision: 'pass' } },
+    ])
+    expect(lifecycle[1]).not.toHaveProperty('retrying')
+  })
+
+  it('surfaces human review without automatically retrying', async () => {
+    const kernel = createCodeyKernel<string>({ agent: runtime(), childTools: ['read'], maxConcurrency: 1 })
+    let executions = 0
+    const batch = await kernel.orchestrator.runBatch({
+      toolCallId: 'governed', parentAgentId: kernel.root.agentId, parentTaskId: 'task-root',
+      tasks: ['Review deployment'], taskIds: ['task-human-review'], timeoutMs: 10_000, metadata: undefined,
+      acceptance: {
+        maxRevisionAttempts: 2,
+        evaluate: () => ({ decision: 'human_review', rationale: 'Deployment risk is unclear.', evidence, risks: ['Needs owner approval'] }),
+      },
+      execute: () => { executions++; return Promise.resolve({ value: 'ready' }) },
+    })
+    expect(executions).toBe(1)
+    expect(batch.results[0]).toMatchObject({ state: 'failed', attempts: 1, error: 'Human review required: Deployment risk is unclear.' })
+    expect(batch.results[0].value?.acceptanceReview?.decision).toBe('human_review')
+  })
+
+  it('stops after the configured revision budget and preserves the final review', async () => {
+    const kernel = createCodeyKernel<string>({ agent: runtime(), childTools: ['read'], maxConcurrency: 1 })
+    const batch = await kernel.orchestrator.runBatch({
+      toolCallId: 'governed', parentAgentId: kernel.root.agentId, parentTaskId: 'task-root',
+      tasks: ['Implement endpoint'], taskIds: ['task-exhausted'], timeoutMs: 10_000, metadata: undefined,
+      acceptance: {
+        maxRevisionAttempts: 1,
+        evaluate: () => ({ decision: 'revise', rationale: 'Required check is missing.', evidence, risks: [], feedback: 'Add the check.' }),
+      },
+      execute: ({ attempt }) => Promise.resolve({ value: `attempt-${attempt}` }),
+    })
+    expect(batch.results[0]).toMatchObject({ state: 'failed', attempts: 2 })
+    expect(batch.results[0].value).toMatchObject({
+      value: 'attempt-2', acceptanceReview: { decision: 'revise', feedback: 'Add the check.' },
+    })
+  })
+
+  it('does not spend governance revision attempts retrying execution failures', async () => {
+    const kernel = createCodeyKernel<string>({ agent: runtime(), childTools: ['read'], maxConcurrency: 1 })
+    let executions = 0
+    let reviews = 0
+    const batch = await kernel.orchestrator.runBatch({
+      toolCallId: 'governed', parentAgentId: kernel.root.agentId, parentTaskId: 'task-root',
+      tasks: ['Implement endpoint'], taskIds: ['task-execution-failed'], timeoutMs: 10_000, metadata: undefined,
+      acceptance: {
+        maxRevisionAttempts: 2,
+        evaluate: () => { reviews++; return { decision: 'pass', rationale: 'ok', evidence, risks: [] } },
+      },
+      execute: () => { executions++; return Promise.resolve({ value: 'failed', success: false, error: 'build failed' }) },
+    })
+    expect(executions).toBe(1)
+    expect(reviews).toBe(0)
+    expect(batch.results[0]).toMatchObject({ state: 'failed', attempts: 1 })
+  })
+
+
+  it('fails closed when the acceptance evaluator errors without spending revision retries', async () => {
+    const kernel = createCodeyKernel<string>({ agent: runtime(), childTools: ['read'], maxConcurrency: 1 })
+    const lifecycle: unknown[] = []
+    kernel.events.subscribe(({ event }) => { if (event.type === 'agent-finished') lifecycle.push(event) })
+    const batch = await kernel.orchestrator.runBatch({
+      toolCallId: 'governed', parentAgentId: kernel.root.agentId, parentTaskId: 'task-root',
+      tasks: ['Implement endpoint'], taskIds: ['task-review-error'], timeoutMs: 10_000, metadata: undefined,
+      acceptance: { maxRevisionAttempts: 2, evaluate: () => { throw new Error('review service unavailable') } },
+      execute: () => Promise.resolve({ value: 'completed output' }),
+    })
+    expect(batch.results[0]).toMatchObject({ state: 'failed', attempts: 1, error: 'review service unavailable' })
+    expect(lifecycle).toMatchObject([{ state: 'failed', error: 'review service unavailable' }])
+  })
+})

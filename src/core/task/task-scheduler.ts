@@ -18,6 +18,7 @@ export type TaskOutcome<T> = Readonly<{
   value: T
   success?: boolean
   error?: string
+  retry?: boolean
   artifacts?: readonly TaskArtifactDraft[]
 }>
 
@@ -317,10 +318,10 @@ export function createTaskScheduler<T>(options: TaskSchedulerOptions = {}): Task
     pump()
   }
 
-  function failOrRetry(task: MutableTask<T>, error: string): void {
+  function failOrRetry(task: MutableTask<T>, error: string, retry = true): void {
     if (task.state !== 'running') return
     running--
-    if (!cancelled && task.attempts < task.maxAttempts) state(task, 'queued', error)
+    if (retry && !cancelled && task.attempts < task.maxAttempts) state(task, 'queued', error)
     else state(task, 'failed', error)
     pump()
   }
@@ -333,7 +334,7 @@ export function createTaskScheduler<T>(options: TaskSchedulerOptions = {}): Task
       task.value = outcome.value
       const success = outcome.success !== false && outcome.error === undefined
       if (!success) {
-        failOrRetry(task, outcome.error || 'Task reported failure')
+        failOrRetry(task, outcome.error || 'Task reported failure', outcome.retry !== false)
         return
       }
       running--

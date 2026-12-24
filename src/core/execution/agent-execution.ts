@@ -8,6 +8,7 @@ export type AgentExecutionRequest<M> = Readonly<{
   toolCallId: string
   index: number
   attempt: number
+  acceptanceFeedback?: string
   metadata: M
 }>
 

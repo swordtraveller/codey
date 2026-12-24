@@ -42,6 +42,14 @@ export function ParallelAgentsToolCard({ block, snapshot, runId }: {
       <span><strong>{block.name}</strong><span className="parallel-agents-card-count">{t('parallelAgentsProgress', { completed, total: data.agents.length })}</span></span>
       <button type="button" disabled={opening} onClick={() => void open()}>{t('parallelAgentsOpen')} <span aria-hidden="true">↗</span></button>
     </div>
+    {data.agents.some(agent => agent.acceptanceReview || agent.acceptanceRetrying) && <div className="parallel-agents-acceptance">
+      {data.agents.filter(agent => agent.acceptanceReview || agent.acceptanceRetrying).map(agent => <p key={agent.index}>
+        {agent.acceptanceRetrying && <strong>{t('parallelAgentsAcceptanceRetrying')}</strong>}
+        {agent.acceptanceReview && <><strong>{t('parallelAcceptance_' + agent.acceptanceReview.decision)}</strong>: {agent.acceptanceReview.rationale}
+          {agent.acceptanceReview.feedback && <> — {agent.acceptanceReview.feedback}</>}
+        </>}
+      </p>)}
+    </div>}
     {error && <p className="tool-preview-error" role="alert">{t('parallelAgentsOpenError')}</p>}
     <LazyDetails className="function-call" summary={t('parallelAgentsRaw')}>
       {() => <>

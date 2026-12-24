@@ -1,5 +1,6 @@
 import { executionSignal, runAgentLoop, type AgentStep, type ToolPort } from '../core/execution/agent-engine'
 import type { AgentScope } from '../core/runtime/agent-runtime'
+import type { AcceptanceReviewBudget } from '../core/acceptance-review'
 import type { ParallelAgents } from './parallel-agents'
 import { abortable, readResponseText } from './abortable'
 import { createContextTokenCounter } from './context-utils'
@@ -557,7 +558,19 @@ export async function requestCompletion(
   tools: object[],
   onUpdate?: (message: ResponseMessage) => void,
   signal?: AbortSignal,
-  runtime?: { agent?: AgentScope; inputTokens?: number; traceId?: string; projectId?: string; conversationId?: string; requestIndex?: number; onRunEvent?: (event: RunEventPayload) => Promise<void>; failoverState?: ModelFailoverState },
+  runtime?: {
+    agent?: AgentScope
+    accounting?: Pick<AcceptanceReviewBudget, 'chargeAttempt' | 'reserveTokens'>
+    inputTokens?: number
+    maxOutputTokens?: number
+    purpose?: 'acceptance'
+    traceId?: string
+    projectId?: string
+    conversationId?: string
+    requestIndex?: number
+    onRunEvent?: (event: RunEventPayload) => Promise<void>
+    failoverState?: ModelFailoverState
+  },
   onModelChange?: (providerName: string, modelName: string) => void,
   onRequestEvent?: (event: ModelRequestEvent) => void,
 ): Promise<ChatResponse> {
@@ -568,9 +581,9 @@ export async function requestCompletion(
   const failoverState: ModelFailoverState = runtime?.failoverState ?? { exhaustedModels: new Map() }
   // Reuse the worker count for every retry. A large model output window should
   // not reserve the whole batch for the first child that reaches the provider.
-  const inputTokens = runtime?.inputTokens ?? (runtime?.agent ? createContextTokenCounter(tools).request(messages) : 0)
+  const inputTokens = runtime?.inputTokens ?? (runtime?.agent || runtime?.accounting ? createContextTokenCounter(tools).request(messages) : 0)
   const outputLimit = Math.min(target.modelMaxOutputTokens || 8192, Math.max(1, target.modelMaxContext - inputTokens),
-    runtime?.agent?.snapshot().parentAgentId ? 8192 : Infinity)
+    runtime?.agent?.snapshot().parentAgentId ? 8192 : Infinity, runtime?.maxOutputTokens ?? Infinity)
   const startIndex = Math.max(0, target.chain.findIndex((member) => member.modelId === failoverState.currentModelId))
   // Tool continuations share exhaustion state; each user turn gets one circular pass.
   const members = [...target.chain.slice(startIndex), ...target.chain.slice(0, startIndex)]
@@ -592,8 +605,11 @@ export async function requestCompletion(
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       throwIfAborted(signal)
       // One admission per provider attempt, including compatibility retries and failover.
-      runtime?.agent?.chargeAttempt()
-      const reservation = runtime?.agent?.reserveTokens(inputTokens, outputLimit)
+      if (runtime?.accounting) runtime.accounting.chargeAttempt()
+      else runtime?.agent?.chargeAttempt()
+      const reservation = runtime?.accounting
+        ? runtime.accounting.reserveTokens(inputTokens, outputLimit)
+        : runtime?.agent?.reserveTokens(inputTokens, outputLimit)
       const modelCallId = randomUUID()
       const modelEvent = {
         callId: modelCallId,
@@ -606,6 +622,7 @@ export async function requestCompletion(
         providerId: member.providerId,
         requestIndex: runtime?.requestIndex ?? 0,
         attempt,
+        ...(runtime?.purpose ? { purpose: runtime.purpose } : {}),
       }
       await runtime?.onRunEvent?.({ type: 'model-call', ...modelEvent, phase: 'started' })
       const controller = new AbortController()

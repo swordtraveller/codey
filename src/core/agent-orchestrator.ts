@@ -1,4 +1,5 @@
 import type { AgentRuntime, AgentScope } from './runtime/agent-runtime'
+import { reviewAcceptance, type AcceptanceEvaluator, type AcceptanceReview, type AcceptanceReviewBudget } from './acceptance-review'
 import type { CoreEventBus } from './events/core-event-bus'
 import type { AgentExecutionPort, AgentExecutionResult } from './execution/agent-execution'
 import type { TaskResult, TaskScheduler, TaskSchedulerEvent, TaskSpec } from './task/task-scheduler'
@@ -22,6 +23,8 @@ export type AgentLifecycleEvent<T> =
     state: ReturnType<AgentScope['snapshot']>['state']
     value?: T
     error?: string
+    acceptanceReview?: AcceptanceReview
+    retrying?: boolean
   }>
 
 export type CodeyCoreEvent<T> =
@@ -33,6 +36,7 @@ export type AgentTaskOutput<T> = Readonly<{
   agentState: ReturnType<AgentScope['snapshot']>['state']
   value?: T
   error?: string
+  acceptanceReview?: AcceptanceReview
 }>
 
 export type AgentBatchResult<T> = Readonly<{
@@ -50,6 +54,7 @@ export type AgentOrchestrator<T> = Readonly<{
     timeoutMs: number
     concurrency?: number
     metadata: M
+    acceptance?: Readonly<{ evaluate: AcceptanceEvaluator<T>; maxRevisionAttempts: number }>
     execute: AgentExecutionPort<M, T>
   }>): Promise<AgentBatchResult<T>>
 }>
@@ -82,13 +87,15 @@ export function createAgentOrchestrator<T>(dependencies: AgentOrchestratorDepend
       timeoutMs: number
       concurrency?: number
       metadata: M
+      acceptance?: Readonly<{ evaluate: AcceptanceEvaluator<T>; maxRevisionAttempts: number }>
       execute: AgentExecutionPort<M, T>
     }>): Promise<AgentBatchResult<T>> {
       if (active) throw new Error('An agent batch is already active')
       if (!input.toolCallId || !input.parentAgentId || !input.parentTaskId || !input.tasks.length ||
           input.tasks.length !== input.taskIds.length || input.tasks.some(task => !task.trim()) ||
           new Set(input.taskIds).size !== input.taskIds.length ||
-          !Number.isSafeInteger(input.timeoutMs) || input.timeoutMs <= 0) throw new Error('Invalid agent batch')
+          !Number.isSafeInteger(input.timeoutMs) || input.timeoutMs <= 0 ||
+          (input.acceptance && (!Number.isSafeInteger(input.acceptance.maxRevisionAttempts) || input.acceptance.maxRevisionAttempts < 0))) throw new Error('Invalid agent batch')
       const concurrency = input.concurrency ?? Math.min(dependencies.maxConcurrency, input.tasks.length)
       if (!Number.isSafeInteger(concurrency) || concurrency < 1 || concurrency > dependencies.maxConcurrency) {
         throw new Error('Agent batch exceeds its concurrency limit')
@@ -119,12 +126,17 @@ export function createAgentOrchestrator<T>(dependencies: AgentOrchestratorDepend
 
       input.tasks.forEach((task, index) => {
         const taskId = input.taskIds[index]
-        const spec: TaskSpec = { id: taskId, parentTaskId: input.parentTaskId, label: task, timeoutMs: input.timeoutMs }
+        const spec: TaskSpec = {
+          id: taskId, parentTaskId: input.parentTaskId, label: task, timeoutMs: input.timeoutMs,
+          maxAttempts: 1 + (input.acceptance?.maxRevisionAttempts ?? 0),
+        }
+        let acceptanceFeedback: string | undefined
         scheduler.add(spec, async context => {
           let child: AgentScope | undefined
           let removeAbort = () => {}
           let output: AgentExecutionResult<T> | undefined
           let failure: string | undefined
+          let acceptanceReview: AcceptanceReview | undefined
           try {
             child = dependencies.runtime.spawn(input.parentAgentId, { tools: dependencies.childTools, timeoutMs: input.timeoutMs })
             const childScope = child
@@ -142,12 +154,33 @@ export function createAgentOrchestrator<T>(dependencies: AgentOrchestratorDepend
             })
             output = await input.execute({
               agent: child, task, taskId, toolCallId: input.toolCallId, index,
-              attempt: context.attempt, metadata: input.metadata,
+              attempt: context.attempt, acceptanceFeedback, metadata: input.metadata,
             })
             if (output.success === false || output.error !== undefined) {
               failure = output.error || 'Agent reported failure'
               dependencies.runtime.finish(child.agentId, 'failed')
-            } else dependencies.runtime.finish(child.agentId, 'completed')
+            } else {
+              if (input.acceptance) {
+                const artifacts = (output.artifacts ?? []).map(artifact => context.publishArtifact(artifact))
+                const reviewBudget: AcceptanceReviewBudget = Object.freeze({
+                  agentId: child.agentId,
+                  signal: child.signal,
+                  beginRequest: () => child!.beginRequest(),
+                  chargeAttempt: () => child!.chargeAttempt(),
+                  reserveTokens: (tokensIn, tokensOut) => child!.reserveTokens(tokensIn, tokensOut),
+                })
+                acceptanceReview = await reviewAcceptance({
+                  taskId, goal: task, result: { state: 'completed', value: output.value }, artifacts,
+                }, input.acceptance.evaluate, reviewBudget)
+                if (acceptanceReview.decision === 'revise') {
+                  acceptanceFeedback = acceptanceReview.feedback
+                  failure = acceptanceFeedback
+                } else if (acceptanceReview.decision === 'human_review') {
+                  failure = `Human review required: ${acceptanceReview.rationale}`
+                }
+              }
+              dependencies.runtime.finish(child.agentId, 'completed')
+            }
           } catch (cause) {
             failure = cause instanceof Error ? cause.message : 'Agent execution failed'
             if (child) {
@@ -166,17 +199,22 @@ export function createAgentOrchestrator<T>(dependencies: AgentOrchestratorDepend
             agentState,
             ...(output ? { value: output.value } : {}),
             ...(failure ? { error: failure } : {}),
+            ...(acceptanceReview ? { acceptanceReview } : {}),
           }
           if (child) await dependencies.events.publish({
             type: 'agent-finished', agentId, parentAgentId: input.parentAgentId, taskId,
             toolCallId: input.toolCallId, index, state: agentState,
             ...(output ? { value: output.value } : {}), ...(failure ? { error: failure } : {}),
+            ...(acceptanceReview ? { acceptanceReview } : {}),
+            ...(acceptanceReview?.decision === 'revise' && context.attempt < 1 + (input.acceptance?.maxRevisionAttempts ?? 0) && !context.signal.aborted
+              ? { retrying: true } : {}),
           })
           return {
             value: taskOutput,
             success: !failure && agentState === 'completed',
             ...(failure ? { error: failure } : {}),
-            ...(output?.artifacts ? { artifacts: output.artifacts.map(artifact => agentState === 'completed' ? artifact : { ...artifact, validationStatus: 'failed' }) } : {}),
+            ...(input.acceptance ? { retry: acceptanceReview?.decision === 'revise' } : {}),
+            ...(!input.acceptance && output?.artifacts ? { artifacts: output.artifacts.map(artifact => agentState === 'completed' ? artifact : { ...artifact, validationStatus: 'failed' }) } : {}),
           }
         })
       })

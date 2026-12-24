@@ -1,4 +1,7 @@
 import { agentStates, type AgentState } from './agent-state'
+import type { TaskRunAcceptanceReview } from './task-run'
+
+export type ParallelAgentAcceptanceReview = Pick<TaskRunAcceptanceReview, 'decision' | 'rationale' | 'feedback'>
 
 export type ParallelAgentsViewInput = { id: string; runId?: string; parameters: string; result?: string; resultError?: boolean }
 export type ParallelAgentView = {
@@ -12,6 +15,8 @@ export type ParallelAgentView = {
   report?: string
   error?: string
   truncated: boolean
+  acceptanceReview?: ParallelAgentAcceptanceReview
+  acceptanceRetrying?: boolean
 }
 export type ParallelAgentsViewData = { id: string; agents: ParallelAgentView[]; revision: number; finished: boolean }
 
@@ -41,12 +46,25 @@ export function parseParallelAgentsView(input: ParallelAgentsViewInput): Paralle
         || (item.artifactId !== undefined && typeof item.artifactId !== 'string')
         || (item.report !== undefined && typeof item.report !== 'string')
         || (item.error !== undefined && typeof item.error !== 'string')
-        || (item.truncated !== undefined && typeof item.truncated !== 'boolean')) return null
+        || (item.truncated !== undefined && typeof item.truncated !== 'boolean')
+        || (item.acceptanceRetrying !== undefined && typeof item.acceptanceRetrying !== 'boolean')) return null
+      if (item.acceptanceReview !== undefined) {
+        const review = item.acceptanceReview
+        if (!review || typeof review !== 'object' || !['pass', 'revise', 'human_review'].includes(review.decision)
+          || typeof review.rationale !== 'string' || !review.rationale.trim()
+          || (review.feedback !== undefined && typeof review.feedback !== 'string')
+          || (review.decision === 'revise' && (typeof review.feedback !== 'string' || !review.feedback.trim()))) return null
+      }
       seen.add(item.index)
       agents.push({ index: item.index, task: tasks[item.index], agentId: item.agentId,
         ...(item.taskId ? { taskId: item.taskId } : {}), ...(item.reportId ? { reportId: item.reportId } : {}),
         ...(item.artifactId ? { artifactId: item.artifactId } : {}), state: item.state,
-        report: item.report, error: item.error, truncated: item.truncated === true })
+        report: item.report, error: item.error, truncated: item.truncated === true,
+        ...(item.acceptanceReview ? { acceptanceReview: {
+          decision: item.acceptanceReview.decision, rationale: item.acceptanceReview.rationale,
+          ...(item.acceptanceReview.feedback !== undefined ? { feedback: item.acceptanceReview.feedback } : {}),
+        } } : {}),
+        ...(item.acceptanceRetrying === true ? { acceptanceRetrying: true } : {}) })
     }
     return { id: input.id, agents: agents.sort((a, b) => a.index - b.index), revision: 1, finished: true }
   } catch { return null }

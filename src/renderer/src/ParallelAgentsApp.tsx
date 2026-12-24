@@ -51,6 +51,12 @@ export function ParallelAgentsApp(): React.JSX.Element {
         <p className="parallel-agent-full-task">{agent.task}</p>
         {agent.agentId && <p className="parallel-agent-id">{agent.agentId}</p>}
         {agent.error && <p className="parallel-agent-error">{agent.error}</p>}
+        {agent.acceptanceRetrying && <p className="parallel-agent-acceptance-retrying">{t('parallelAgentsAcceptanceRetrying')}</p>}
+        {agent.acceptanceReview && <div className="parallel-agent-acceptance">
+          <strong>{t('parallelAcceptance_' + agent.acceptanceReview.decision)}</strong>
+          <p>{agent.acceptanceReview.rationale}</p>
+          {agent.acceptanceReview.feedback && <p>{agent.acceptanceReview.feedback}</p>}
+        </div>}
         {agent.report ? <pre className="parallel-agent-report">{agent.report}</pre> : <p className="parallel-agent-empty">{t(agent.state === 'pending' || agent.state === 'running' ? 'parallelAgentsAwaitingReport' : 'parallelAgentsNoReport')}</p>}
         {agent.truncated && <p className="parallel-agent-preview-hint">{t('parallelAgentsTruncated')}</p>}
       </section>

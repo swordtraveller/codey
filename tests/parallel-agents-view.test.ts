@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { parseParallelAgentsView, type ParallelAgentsViewInput } from '../src/shared/parallel-agents-view'
 
-const result = (index: number, state = 'completed') => ({ index, agentId: `agent-${index}`, state, report: `Report ${index}` })
+const result = (index: number, state = 'completed'): Record<string, any> => ({ index, agentId: `agent-${index}`, state, report: `Report ${index}` })
 const input = (results = [result(0), result(1)], tasks = ['Inspect runtime', 'Inspect UI']): ParallelAgentsViewInput => ({
   id: 'batch-1', parameters: JSON.stringify({ tasks }),
   result: JSON.stringify({ success: results.every((item) => item.state === 'completed'), results }),
@@ -25,6 +25,12 @@ describe('parallel agent result snapshots', () => {
       { state: 'completed', report: 'Report 0', truncated: true },
       { state: 'timeout', error: 'Child timed out', truncated: false },
     ])
+  })
+  it('preserves validated acceptance decisions and feedback', () => {
+    const value = input([{ ...result(0), acceptanceReview: { decision: 'human_review', rationale: 'Deployment risk is unclear.', risks: ['Needs owner approval'], evidence: [{ source: 'task-result', detail: 'Report reviewed' }] } }, result(1)])
+    expect(parseParallelAgentsView(value)?.agents[0].acceptanceReview).toEqual({ decision: 'human_review', rationale: 'Deployment risk is unclear.' })
+    value.result = JSON.stringify({ success: true, results: [{ ...result(0), acceptanceReview: { decision: 'revise', rationale: 'Missing test', feedback: '' } }, result(1)] })
+    expect(parseParallelAgentsView(value)).toBeNull()
   })
   it('rejects malformed and tool-error results so the original card remains available', () => {
     for (const value of [

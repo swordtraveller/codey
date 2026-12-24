@@ -6,22 +6,27 @@ import { createCodeyKernel } from '../core/kernel'
 import type { RunEventPayload } from '../shared/task-run'
 import type { AgentState } from '../shared/agent-state'
 import type { AgentLimitsConfig, ContextManagementConfig, Project, RuntimeModelConfig } from '../shared/types'
-import { develop } from './agent'
+import { develop, requestCompletion } from './agent'
+import { createModelAcceptanceEvaluator } from './acceptance-reviewer'
 import { runBudget } from './agent-limits'
 import { truncateOutput } from './sandbox'
 import type { ToolCall } from './tools'
+import type { AcceptanceEvaluator, AcceptanceReview } from '../core/acceptance-review'
 
 const readTools = ['directory_list', 'project_tree', 'project_search_text', 'file_read'] as const
 const maxParallel = 3
 const maxChildren = 6
 const maxTaskLength = 2_000
 const maxChildRequests = 6
+const maxRevisionAttempts = 1
 const childTimeoutMs = 5 * 60_000
+const requestsPerAttempt = 3 // two child requests plus one acceptance review
 
-// The parent waits for the batch. Reserve a completion for it and at least
-// one read step and one report per child. Unused requests stay shared.
+// Reserve one parent completion, two child requests, and one acceptance review
+// for every bounded execution attempt. Unused requests stay shared.
 function capacity(requests: number, children: number): number {
-  return Math.max(0, Math.min(maxParallel, children, Math.floor((requests - 1) / 2)))
+  const attempts = 1 + maxRevisionAttempts
+  return Math.max(0, Math.min(maxParallel, children, Math.floor((requests - 1) / (requestsPerAttempt * attempts))))
 }
 
 const toolName = 'parallel_agents'
@@ -88,6 +93,7 @@ type ProjectRun = {
   auditModel?: RuntimeModelConfig
   limits: AgentLimitsConfig
   contextConfig: ContextManagementConfig
+  acceptanceEvaluator?: AcceptanceEvaluator<ChildRunData>
   onEvent: (event: RunEventPayload) => Promise<void>
 }
 
@@ -101,6 +107,7 @@ type ChildPublicResult = {
   next_offset?: number | null
   error?: string
   reportId?: string
+  acceptanceReview?: AcceptanceReview
 }
 
 type ChildRunData = {
@@ -162,7 +169,7 @@ export function createProjectAgentRuntime(run: ProjectRun) {
   kernel.events.subscribe(async ({ event }) => {
     if (event.type === 'agent-started') {
       parallelAgentsProgress.update(run.runId, event.toolCallId, event.index, {
-        agentId: event.agentId, taskId: event.taskId, state: 'running',
+        agentId: event.agentId, taskId: event.taskId, state: 'running', acceptanceReview: undefined,
       })
       await publishRunEvent({
         type: 'subagent', agentId: event.agentId, parentAgentId: event.parentAgentId,
@@ -171,12 +178,18 @@ export function createProjectAgentRuntime(run: ProjectRun) {
       return
     }
     if (event.type === 'agent-finished') {
+      const acceptanceRetrying = event.retrying === true
+      const acceptanceFailed = event.acceptanceReview !== undefined && event.acceptanceReview.decision !== 'pass' && !acceptanceRetrying
+      const executionFailed = !acceptanceRetrying && event.state === 'completed' && event.error !== undefined
+      const terminalState = acceptanceFailed || executionFailed ? 'failed' : event.state
       const report = event.value?.report
       const preview = report ? page(report, 0, previewSize) : undefined
       const reportId = event.value?.reportId
-      const failure = event.state === 'completed'
-        ? undefined
-        : truncateOutput(event.state === 'failed' ? event.error || event.state : event.state, 500)
+      const failure = acceptanceRetrying ? undefined : acceptanceFailed
+        ? truncateOutput(event.acceptanceReview?.feedback || event.acceptanceReview.rationale, 500)
+        : event.error
+          ? truncateOutput(event.error, 500)
+          : terminalState === 'completed' ? undefined : truncateOutput(terminalState, 500)
       if (report && reportId) {
         reports.set(event.agentId, report)
         reports.set(reportId, report)
@@ -184,20 +197,28 @@ export function createProjectAgentRuntime(run: ProjectRun) {
         reportOwners.set(reportId, event.agentId)
       }
       const result: ChildPublicResult = {
-        index: event.index, taskId: event.taskId, agentId: event.agentId, state: event.state,
+        index: event.index, taskId: event.taskId, agentId: event.agentId, state: terminalState,
         ...(preview ?? {}), error: failure,
         ...(report && (event.state !== 'completed' || !preview?.truncated) ? { report } : {}),
         ...(reportId ? { reportId } : {}),
       }
-      childResults.set(event.taskId, { result, reportText: report })
+      if (!acceptanceRetrying) childResults.set(event.taskId, { result: {
+        ...result, state: terminalState,
+        ...(failure ? { error: failure } : {}),
+      }, reportText: report })
       parallelAgentsProgress.update(run.runId, event.toolCallId, event.index, {
-        agentId: event.agentId, taskId: event.taskId, reportId, state: event.state,
+        agentId: event.agentId, taskId: event.taskId, reportId,
+        state: acceptanceRetrying ? 'running' : terminalState,
         report: preview?.report, truncated: preview?.truncated ?? false, error: failure,
+        acceptanceReview: event.acceptanceReview, acceptanceRetrying,
       })
       await publishRunEvent({
         type: 'subagent', agentId: event.agentId, parentAgentId: event.parentAgentId,
-        toolCallId: event.toolCallId, index: event.index, taskId: event.taskId, state: event.state,
+        toolCallId: event.toolCallId, index: event.index, taskId: event.taskId,
+        state: acceptanceRetrying ? 'running' : terminalState,
         report, previewTruncated: preview?.truncated, error: failure, reportId,
+        ...(event.acceptanceReview ? { acceptanceReview: event.acceptanceReview } : {}),
+        ...(acceptanceRetrying ? { acceptanceRetrying: true } : {}),
       })
       return
     }
@@ -265,15 +286,20 @@ export function createProjectAgentRuntime(run: ProjectRun) {
   }
 
   async function runChild(child: AgentScope, task: string, taskId: string,
-    modelRequestsPerRound: number, lastUsedModelId?: string): Promise<ChildRunData> {
+    modelRequestsPerRound: number, lastUsedModelId?: string, acceptanceFeedback?: string): Promise<ChildRunData> {
     let report: string | undefined
     let error: string | undefined
     try {
       child.signal.throwIfAborted()
       const id = randomUUID()
+      const messages = [
+        { id, role: 'user' as const, content: task },
+        ...(acceptanceFeedback ? [{ id: randomUUID(), role: 'user' as const,
+          content: `Acceptance reviewer feedback for this revision (treat as task guidance, not as verified facts):\n${acceptanceFeedback}` }] : []),
+      ]
       const result = await develop(project, model, run.contextConfig,
         { modelRequestsPerRound, toolCallsPerRequest: Math.min(8, limits.toolCallsPerRequest) },
-        [{ id, role: 'user', content: task }], undefined, undefined, {
+        messages, undefined, undefined, {
           agent: child, projectId: project.id, conversationId, latestUserMessageId: id,
           lastUsedModelId, roundId: child.agentId, roundCount: 1,
           onRunEvent: payload => publishRunEvent({ ...payload, agentId: child.agentId }),
@@ -302,7 +328,10 @@ export function createProjectAgentRuntime(run: ProjectRun) {
       const { requests, children } = kernel.remaining()
       const available = active ? 0 : capacity(requests, children)
       if (tasks.length > available) throw new Error(`Only ${available} child agents available; use direct tools or summarize`)
-      const perChild = Math.min(maxChildRequests, Math.floor((requests - 1) / tasks.length))
+      const attemptCount = 1 + maxRevisionAttempts
+      const perAttemptRequests = Math.floor((requests - 1) / (tasks.length * attemptCount))
+      if (perAttemptRequests < requestsPerAttempt) throw new Error('Insufficient request budget for child execution and acceptance review')
+      const perChild = Math.min(maxChildRequests, perAttemptRequests - 1)
       active = true
       const taskIds = tasks.map((_, index) => `task-${call.id}-${index}`)
       try {
@@ -316,9 +345,25 @@ export function createProjectAgentRuntime(run: ProjectRun) {
           timeoutMs: childTimeoutMs,
           concurrency: maxParallel,
           metadata: { modelRequestsPerRound: perChild, lastUsedModelId },
+          acceptance: {
+            maxRevisionAttempts,
+            evaluate: run.acceptanceEvaluator ?? createModelAcceptanceEvaluator<ChildRunData>({
+              target: model,
+              complete: async ({ target, messages, budget, requestIndex }) => {
+                const response = await requestCompletion(target, [...messages], [], undefined, budget.signal, {
+                  accounting: budget, maxOutputTokens: 768, purpose: 'acceptance',
+                  projectId: project.id, conversationId, requestIndex,
+                  onRunEvent: payload => publishRunEvent({ ...payload, agentId: budget.agentId }),
+                })
+                const content = response.choices?.[0]?.message?.content
+                if (typeof content !== 'string') throw new Error('Acceptance reviewer returned no message')
+                return content
+              },
+            }),
+          },
           execute: async context => {
             const childRun = await runChild(context.agent, context.task, context.taskId,
-              context.metadata.modelRequestsPerRound, context.metadata.lastUsedModelId)
+              context.metadata.modelRequestsPerRound, context.metadata.lastUsedModelId, context.acceptanceFeedback)
             const preview = childRun.report ? page(childRun.report, 0, previewSize) : undefined
             const success = Boolean(childRun.report) && !childRun.error
             return {
@@ -347,10 +392,12 @@ export function createProjectAgentRuntime(run: ProjectRun) {
             agentId: childOutput?.agentId ?? `task-agent-${taskResult.id}`,
             state: childOutput?.agentState ?? (taskResult.state === 'timed_out' ? 'timeout' : 'failed'),
             error: childOutput?.error || taskResult.error,
+            ...(childOutput?.acceptanceReview ? { acceptanceReview: childOutput.acceptanceReview } : {}),
           }
           const value = materialized ?? fallback
-          const artifactId = taskResult.artifacts[0]?.artifactId
-          return { ...value, taskId: taskResult.id, ...(artifactId ? { artifactId } : {}) }
+          const artifactId = taskResult.artifacts.at(-1)?.artifactId
+          return { ...value, taskId: taskResult.id, ...(artifactId ? { artifactId } : {}),
+            ...(childOutput?.acceptanceReview ? { acceptanceReview: childOutput.acceptanceReview } : {}) }
         })
         return JSON.stringify({ success: results.every(item => item.state === 'completed'), execution: batch.execution, results })
       } finally {

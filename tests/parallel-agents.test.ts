@@ -8,8 +8,10 @@ import { turnDiagnostics } from '../src/shared/turn-diagnostics'
 import { runAgentTool } from '../src/main/tools'
 import { develop } from '../src/main/agent'
 import { createProjectAgentRuntime, parallelAgentTools } from '../src/main/parallel-agents'
+import type { AcceptanceEvaluator, AcceptanceReviewBudget } from '../src/core/acceptance-review'
 import { TaskRunJournal } from '../src/main/task-run-journal'
 import { turnTokenUsage } from '../src/shared/conversation-turn'
+import type { TaskRunEvent } from '../src/shared/task-run'
 import { defaultContextManagementConfig, defaultModelConfig, type Project } from '../src/shared/types'
 
 vi.setConfig({ testTimeout: 30_000 })
@@ -53,7 +55,17 @@ afterEach(async () => {
   await rm(path, { recursive: true, force: true })
 })
 
-function setup(modelRequestsPerRound = 12, tokensPerRound?: number) {
+const passAcceptance = ({ taskId }: { taskId: string }, budget?: AcceptanceReviewBudget) => {
+  budget?.beginRequest()
+  budget?.chargeAttempt()
+  budget?.reserveTokens(0, 32)?.settle(16)
+  return {
+    decision: 'pass' as const, rationale: 'The completed agent report satisfies the task.',
+    evidence: [{ source: 'task-result' as const, detail: `Task ${taskId} completed with a report.` }], risks: [],
+  }
+}
+
+function setup(modelRequestsPerRound = 25, tokensPerRound?: number, acceptanceEvaluator: AcceptanceEvaluator<unknown> | null = passAcceptance) {
   const project: Project = {
     id: 'project', name: 'Project', archived: false, defaultModelConfigId: null,
     contextConfigOverride: null, commandExecutionDefault: null, agentLimitsDefault: null,
@@ -65,7 +77,7 @@ function setup(modelRequestsPerRound = 12, tokensPerRound?: number) {
   const controller = new AbortController()
   const { kernel, parallelAgents } = createProjectAgentRuntime({
     project, conversationId: 'conversation', taskId: 'task', runId, model, limits, contextConfig,
-    signal: controller.signal, onEvent: async payload => { await journal.append('run', payload) },
+    acceptanceEvaluator: acceptanceEvaluator ?? undefined, signal: controller.signal, onEvent: async payload => { await journal.append('run', payload) },
   })
   const execute = vi.fn(async () => undefined)
   const run = (onProgress?: Parameters<typeof develop>[5], onCheckpoint?: NonNullable<Parameters<typeof develop>[7]>['onCheckpoint']) => develop(project, model, contextConfig, limits,
@@ -184,7 +196,7 @@ describe('Parallel read-only agents', () => {
     expect(info.rootTools.map(t => t.id)).toEqual(['call-0', 'call-1', 'call-2'])
     expect(info.rootTools[0].at).toBe(saved.find(e => e.type === 'tool-call')!.at)
     expect(info.header.join(' ')).toContain('"remaining":149950')
-    expect(kernel.tokensRemaining()).toBe(149950)
+    expect(kernel.tokensRemaining()).toBe(149934)
     kernel.finish(agentId, 'completed')
   })
 
@@ -277,13 +289,15 @@ describe('Parallel read-only agents', () => {
   it('advertises only the concurrency supported by both remaining budgets', () => {
     expect(parallelAgentTools(2)).toEqual([])
     expect(parallelAgentTools(10, 0)).toEqual([])
-    for (const [requests, children, max] of [[3, 6, 1], [5, 6, 2], [7, 6, 3], [60, 1, 1]]) {
-      expect(parallelAgentTools(requests, children)[0].function.parameters.properties.tasks.maxItems).toBe(max)
+    for (const [requests, children, max] of [[6, 6, 0], [7, 6, 1], [13, 6, 2], [19, 6, 3], [60, 1, 1]]) {
+      const tools = parallelAgentTools(requests, children)
+      if (max === 0) expect(tools).toEqual([])
+      else expect(tools[0].function.parameters.properties.tasks.maxItems).toBe(max)
     }
   })
 
   it('overlaps real child loops, isolates histories and returns ordered reports with one parent request reserved', async () => {
-    const { kernel, run, execute, runId } = setup(6)
+    const { kernel, run, execute, runId } = setup(14)
     const requests: RequestBody[] = []
     const waiting = new Map<string, (response: Response) => void>()
     vi.stubGlobal('fetch', vi.fn(async (_url, init) => {
@@ -318,14 +332,14 @@ describe('Parallel read-only agents', () => {
     expect(execute).not.toHaveBeenCalled()
     expect(toolNames(requests[0])).toContain('parallel_agents')
     expect(toolNames(requests.at(-1)!)).not.toContain('parallel_agents')
-    expect(requests.at(-1)!.messages.at(-1)?.content).toContain('LAST MODEL REQUEST')
+    expect(requests.at(-1)!.messages.at(-1)?.content).not.toContain('LAST MODEL REQUEST')
     for (const request of requests.slice(1, -1)) {
       expect(toolNames(request)).toEqual(['directory_list', 'file_read', 'project_search_text', 'project_tree'])
       expect(JSON.stringify(request)).not.toMatch(/parent-only|private-memory|private-instructions/)
       expect(request.messages.filter(m => m.role === 'user')).toHaveLength(1)
     }
     expect(requests.filter(r => r.messages.some(m => m.content === 'const example = 42'))).toHaveLength(2)
-    expect(kernel.remaining()).toMatchObject({ requests: 0, attempts: 6, toolCalls: 45, children: 4 })
+    expect(kernel.remaining()).toMatchObject({ requests: 6, attempts: 20, toolCalls: 109, children: 4 })
     const events = (await TaskRunJournal.open(join(path, 'events.jsonl'))).all()
     const states = events.filter(event => event.type === 'subagent')
     expect(states.map(e => [e.index, e.state])).toEqual([[0, 'running'], [1, 'running'], [1, 'completed'], [0, 'completed']])
@@ -365,7 +379,7 @@ describe('Parallel read-only agents', () => {
   })
 
   it('rejects malformed or over-budget batches atomically and never reuses a child slot', async () => {
-    const { kernel, parallelAgents } = setup(15)
+    const { kernel, parallelAgents } = setup(25)
     const fetchMock = vi.fn(async () => reply({ content: 'done' }))
     vi.stubGlobal('fetch', fetchMock)
     for (const invalid of [batch(), batch('ok', ' '), batch('x'.repeat(2001)), batch('a', 'b', 'c', 'd'),
@@ -381,10 +395,93 @@ describe('Parallel read-only agents', () => {
     expect(kernel.remaining().children).toBe(0)
     expect(fetchMock).toHaveBeenCalledTimes(6)
     kernel.finish(kernel.root.agentId, 'completed')
-    const small = setup(4)
-    await expect(small.parallelAgents.execute(batch('a', 'b'))).rejects.toThrow('Only 1')
+    const small = setup(6)
+    await expect(small.parallelAgents.execute(batch('a', 'b'))).rejects.toThrow('Only 0')
     expect(small.kernel.snapshots()).toHaveLength(1)
     small.kernel.cancel(small.kernel.root.agentId)
+  })
+
+  it('runs the model acceptance reviewer through the shared request, attempt and token budget', async () => {
+    const { kernel, parallelAgents } = setup(8, 150_000, null)
+    const bodies: RequestBody[] = []
+    vi.stubGlobal('fetch', vi.fn(async (_url, init) => {
+      const body: RequestBody = JSON.parse(init.body)
+      bodies.push(body)
+      if (body.messages.some(message => message.role === 'system' && message.content.includes('task acceptance reviewer'))) {
+        return reply({ content: JSON.stringify({
+          decision: 'pass', rationale: 'The report satisfies the requested task.',
+          evidence: [{ source: 'task-result', detail: 'The completed agent report directly addresses the task.' }], risks: [],
+        }) })
+      }
+      return reply({ content: 'Completed report with implementation evidence.' })
+    }))
+
+    const result = JSON.parse(await parallelAgents.execute(batch('Review the endpoint implementation')))
+    expect(result.success).toBe(true)
+    const reviewRequest = bodies.find(body => body.messages.some(message => message.role === 'system' && message.content.includes('task acceptance reviewer')))
+    expect(reviewRequest).toBeDefined()
+    expect(JSON.parse(reviewRequest!.messages.at(-1)!.content)).toMatchObject({
+      goal: 'Review the endpoint implementation', state: 'completed',
+      result: { report: 'Completed report with implementation evidence.' },
+    })
+    const reviewEvents = journal.all().filter((event): event is Extract<TaskRunEvent, { type: 'model-call' }> =>
+      event.type === 'model-call' && event.purpose === 'acceptance')
+    expect(reviewEvents.map(event => event.phase)).toEqual(['started', 'finished'])
+    expect(reviewEvents[0]).toMatchObject({ agentId: expect.any(String), reservedTokens: expect.any(Number) })
+    expect(reviewEvents[0].reservedTokens).toBeGreaterThan(768)
+    expect(kernel.remaining()).toMatchObject({ requests: 6, attempts: 14 })
+    kernel.finish(kernel.root.agentId, 'completed')
+  })
+
+  it('feeds revision guidance into a fresh child run and returns its final artifact', async () => {
+    let reviews = 0
+    const reviseOnce = ({ taskId }: { taskId: string }, budget?: AcceptanceReviewBudget) => {
+      budget?.beginRequest()
+      budget?.chargeAttempt()
+      budget?.reserveTokens(0, 32)?.settle(16)
+      reviews += 1
+      return reviews === 1
+        ? { decision: 'revise' as const, rationale: 'A verification step is missing.',
+          evidence: [{ source: 'task-result' as const, detail: 'The first report omits a verification step.' }],
+          risks: [], feedback: 'Add the verification step and report its result.' }
+        : { decision: 'pass' as const, rationale: 'The revised report includes verification.',
+          evidence: [{ source: 'task-result' as const, detail: `Revised task ${taskId} includes the check.` }], risks: [] }
+    }
+    const { kernel, parallelAgents } = setup(12, undefined, reviseOnce)
+    const childBodies: RequestBody[] = []
+    vi.stubGlobal('fetch', vi.fn(async (_url, init) => {
+      const body: RequestBody = JSON.parse(init.body)
+      childBodies.push(body)
+      const revised = body.messages.some(message => message.content.includes('Acceptance reviewer feedback for this revision'))
+      return reply({ content: revised ? 'Final implementation report with verification.' : 'Initial implementation report.' })
+    }))
+
+    const result = JSON.parse(await parallelAgents.execute(batch('Implement and verify the endpoint')))
+    expect(result.success).toBe(true)
+    expect(reviews).toBe(2)
+    expect(childBodies).toHaveLength(2)
+    expect(childBodies[1].messages.some(message => message.content.includes('Add the verification step and report its result.'))).toBe(true)
+    expect(result.results[0]).toMatchObject({ state: 'completed', report: 'Final implementation report with verification.', acceptanceReview: { decision: 'pass' } })
+    const artifacts = journal.all().filter((event): event is Extract<TaskRunEvent, { type: 'artifact' }> =>
+      event.type === 'artifact' && event.taskId === 'task-call-0-0')
+    expect(artifacts).toHaveLength(2)
+    expect(result.results[0].artifactId).toBe(artifacts.at(-1)?.artifactId)
+    kernel.finish(kernel.root.agentId, 'completed')
+  })
+
+  it('records acceptance evaluator errors as failed subagent results', async () => {
+    const { kernel } = setup()
+    const batchResult = await kernel.orchestrator.runBatch({
+      toolCallId: 'acceptance-error', parentAgentId: kernel.root.agentId, parentTaskId: 'task',
+      tasks: ['Review completed output'], taskIds: ['task-review-error'], timeoutMs: 10_000, metadata: undefined,
+      acceptance: { maxRevisionAttempts: 1, evaluate: () => { throw new Error('review unavailable') } },
+      execute: () => Promise.resolve({ value: { report: 'Completed report.' } }),
+    })
+    expect(batchResult.results[0]).toMatchObject({ state: 'failed', attempts: 1 })
+    expect(journal.all().filter(event => event.type === 'subagent').at(-1)).toMatchObject({
+      type: 'subagent', state: 'failed', error: 'review unavailable',
+    })
+    kernel.finish(kernel.root.agentId, 'completed')
   })
 
   it('drains child cancellations before recording the parent tool end even if fetch ignores cancellation', async () => {

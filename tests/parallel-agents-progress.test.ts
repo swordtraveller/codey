@@ -19,6 +19,24 @@ it('updates a stable snapshot through partial results and termination without lo
   expect(snapshot.revision).toBe(4)
 })
 
+it('publishes revision state and replaces it with the final acceptance decision', () => {
+  const store = new ParallelAgentsProgressStore()
+  const snapshot = store.track('run', pending())
+  store.update('run', 'call', 0, {
+    state: 'running', acceptanceReview: { decision: 'revise', rationale: 'A required test is missing.', feedback: 'Add it.' }, acceptanceRetrying: true,
+  })
+  expect(snapshot.agents[0]).toMatchObject({ state: 'running', acceptanceRetrying: true, acceptanceReview: { decision: 'revise' } })
+  store.update('run', 'call', 0, {
+    state: 'running', acceptanceReview: undefined,
+  })
+  expect(snapshot.agents[0]).toMatchObject({ state: 'running', acceptanceRetrying: true })
+  expect(snapshot.agents[0].acceptanceReview).toBeUndefined()
+  store.update('run', 'call', 0, {
+    state: 'completed', acceptanceReview: { decision: 'pass', rationale: 'The revised report satisfies the goal.' }, acceptanceRetrying: false,
+  })
+  expect(snapshot.agents[0]).toMatchObject({ state: 'completed', acceptanceRetrying: false, acceptanceReview: { decision: 'pass' } })
+})
+
 it('isolates reused provider call IDs across runs and never replaces historical results', () => {
   const store = new ParallelAgentsProgressStore()
   const first = store.track('run-1', pending())
