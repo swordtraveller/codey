@@ -3003,6 +3003,7 @@ h1 {
 .parallel-agents-card-bar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; padding: 12px 14px; }
 .parallel-agents-card-bar strong { font-size: 12px; }
 .parallel-agents-card-count { margin-left: 10px; font-size: 12px; color: #666; }
+.parallel-agents-workspace-mode { margin-left: 10px; color: #2868a9; font-size: 11px; }
 .parallel-agents-card-bar button { padding: 6px 10px; border: 1px solid #d2d2ce; border-radius: 5px; background: #fff; color: #242424; font: inherit; font-size: 12px; cursor: pointer; }
 .parallel-agents-card-bar button:hover { background: #f1f5fa; border-color: #96b2d5; }
 .parallel-agents-card-bar button:disabled { opacity: .6; cursor: default; }
@@ -3041,6 +3042,16 @@ h1 {
 .parallel-agent-id { color: #777; font: 11px/1.5 ui-monospace, monospace; overflow-wrap: anywhere; margin: 0 0 16px; }
 .parallel-agent-report { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; padding-top: 14px; border-top: 1px solid #ededeb; font: inherit; }
 .parallel-agent-error { white-space: pre-wrap; overflow-wrap: anywhere; color: #a92e2e; padding: 10px; border-radius: 5px; background: #fff3f1; }
+.parallel-agent-workspace { margin: 14px 0; padding: 10px 12px; border: 1px solid #dfe5eb; border-radius: 6px; background: #fbfcfd; }
+.parallel-agent-workspace-heading { display: flex; justify-content: space-between; gap: 10px; align-items: center; font-size: 12px; }
+.parallel-agent-workspace-status { color: #2868a9; font-size: 11px; }
+.parallel-agent-workspace-status-applied { color: #347a43; }
+.parallel-agent-workspace-status-discarded { color: #777; }
+.parallel-agent-changed-files { margin: 8px 0 0; padding-left: 18px; font-size: 12px; }
+.parallel-agent-changed-files code { overflow-wrap: anywhere; }
+.parallel-agent-workspace-diff { margin-top: 8px; font-size: 12px; }
+.parallel-agent-workspace-diff pre { max-height: 260px; overflow: auto; margin: 8px 0 0; padding: 8px; background: #f3f4f5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.parallel-agent-node-meta .parallel-agent-workspace-status { margin-left: 8px; }
 .parallel-agent-empty, .parallel-agent-preview-hint { color: #777; font-size: 12px; }
 @media (max-width: 600px) {
   .parallel-agents-window { padding: 16px; }

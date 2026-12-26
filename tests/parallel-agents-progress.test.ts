@@ -86,3 +86,19 @@ it('revises pending arguments without detaching viewers, then freezes tasks once
   expect(original.finished).toBe(true)
   expect(original.agents.every(agent => agent.state === 'failed')).toBe(true)
 })
+
+it('updates only the original workspace after completion and call ID reuse', () => {
+  const store = new ParallelAgentsProgressStore()
+  const first = store.track('run', pending())
+  expect(store.track('run', { ...pending(), workspaceMode: 'isolated' })).toBe(first)
+  expect(first.workspaceMode).toBe('isolated')
+  store.update('run', 'call', 0, { state: 'completed', workspaceId: 'left', workspaceStatus: 'active' })
+  store.finish('run', 'call', 'failed')
+  const retry = store.track('run', pending())
+  const update = { workspaceStatus: 'applied' as const, changedFiles: ['left.ts'] }
+  store.updateWorkspace(first, 0, { workspaceId: 'other', ...update })
+  expect(first.agents[0].workspaceStatus).toBe('active')
+  store.updateWorkspace(first, 0, { workspaceId: 'left', ...update })
+  expect(first.agents[0]).toMatchObject(update)
+  expect(retry.agents[0].workspaceStatus).toBeUndefined()
+})

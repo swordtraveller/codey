@@ -40,6 +40,18 @@ describe('acceptance review protocol', () => {
     })).toThrow('unavailable artifact')
   })
 
+  it('canonicalizes a valid artifact reference when the evaluator labels its source as task-result', () => {
+    const review = validateAcceptanceReview(input, {
+      ...passing,
+      evidence: [{ source: 'task-result', artifactId: 'artifact-1', detail: 'Test report shows passing checks.' }],
+    })
+    expect(review.evidence).toEqual([{ source: 'artifact', artifactId: 'artifact-1', detail: 'Test report shows passing checks.' }])
+    expect(() => validateAcceptanceReview(input, {
+      ...passing,
+      evidence: [{ source: 'task-result', artifactId: 'not-provided', detail: 'Unverified report.' }],
+    })).toThrow('unavailable artifact')
+  })
+
   it('does not allow a failed task or another task’s artifact to be accepted', () => {
     expect(() => validateAcceptanceReview({ ...input, result: { state: 'failed', error: 'tests failed' } }, passing))
       .toThrow('must be completed')
@@ -52,6 +64,13 @@ describe('acceptance review protocol', () => {
       evidence: [{ source: 'artifact', artifactId: 'foreign', detail: 'Foreign report.' }],
     })).toThrow('unavailable artifact')
   })
+  it('ignores blank optional feedback on a final decision but still requires actionable revision feedback', () => {
+    expect(validateAcceptanceReview(input, { ...passing, feedback: '   ' }).decision).toBe('pass')
+    expect(() => validateAcceptanceReview(input, {
+      ...passing, decision: 'revise', feedback: '  ',
+    })).toThrow('feedback must be non-empty')
+  })
+
   it('requires non-empty revision feedback and rejects invalid decisions', () => {
     expect(() => validateAcceptanceReview(input, {
       ...passing, decision: 'revise', feedback: '  ',

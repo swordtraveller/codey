@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process'
-import { lstat, realpath } from 'node:fs/promises'
-import { relative, resolve, sep } from 'node:path'
-import { safeResolveExistingPath, safeResolveWritablePath, truncateOutput } from './sandbox'
+import { lstat, open, realpath } from 'node:fs/promises'
+import { isAbsolute, relative, resolve, sep } from 'node:path'
+import { safeResolveExistingPath, safeResolveRegularPath, safeResolveWritablePath, truncateOutput } from './sandbox'
 
 type GitProcessResult = {
   exitCode: number
@@ -88,6 +88,7 @@ function runGit(
     }, timeoutMs)
     signal?.addEventListener('abort', onAbort, { once: true })
 
+    child.stdout?.setEncoding('utf8')
     child.stdout?.on('data', (chunk: Buffer | string) => {
       stdout = appendOutput(stdout, chunk)
     })
@@ -305,4 +306,84 @@ export async function gitGetCurrentBranch(
   const result = await runGit(root, ['symbolic-ref', '--quiet', '--short', 'HEAD'], [0, 1], gitTimeoutMs, signal)
   const branch = result.exitCode === 0 ? result.stdout.trim() : null
   return { branch, detached: branch === null }
+}
+
+export type GitWorkspaceFileChange = Readonly<{ path: string; status: 'A' | 'M' | 'D' }>
+export type GitWorkspaceChanges = Readonly<{
+  diff: string
+  changedFiles: readonly string[]
+  fileChanges: readonly GitWorkspaceFileChange[]
+}>
+
+/** Machine-readable output must never be treated as a partial list of paths. */
+async function workspaceStatus(root: string, signal?: AbortSignal, includeIgnored = false) {
+  const args = ['status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=all']
+  if (includeIgnored) args.push('--ignored')
+  const { stdout } = await runGit(root, args, [0], gitTimeoutMs, signal)
+  if (!stdout) return []
+  if (stdout.length > maxGitOutputSize || !stdout.endsWith('\0') || stdout.includes('\uFFFD')) {
+    throw new Error('Cannot safely read the complete Git change list')
+  }
+  return stdout.slice(0, -1).split('\0').map(entry => {
+    if (entry.length < 4 || entry[2] !== ' ') throw new Error('Invalid Git change list')
+    return { status: entry.slice(0, 2), path: entry.slice(3) }
+  })
+}
+
+export async function gitRepositorySnapshot(workspaceRoot: string, signal?: AbortSignal) {
+  const root = await repositoryRoot(workspaceRoot, signal)
+  const head = (await runGit(root, ['rev-parse', '--verify', 'HEAD'], [0], gitTimeoutMs, signal)).stdout.trim()
+  if (!/^[0-9a-f]{40}$/i.test(head)) throw new Error('A committed Git HEAD is required for isolated development')
+  const changes = await workspaceStatus(root, signal)
+  return { root, head, changedFiles: changes.map(change => change.path) }
+}
+
+function outsideWorktree(root: string, path: string): string {
+  const target = resolve(path)
+  const fromRoot = relative(root, target)
+  if (!isAbsolute(path) || (!fromRoot.startsWith('..' + sep) && !isAbsolute(fromRoot))) {
+    throw new Error('An isolated worktree must be outside the source repository')
+  }
+  return target
+}
+
+/** Internal operations: the manager owns the temporary path and pins the commit. */
+export async function gitCreateDetachedWorktree(root: string, path: string, head: string): Promise<void> {
+  const target = outsideWorktree(root, await realpath(path))
+  if (!/^[0-9a-f]{40}$/i.test(head)) throw new Error('Invalid workspace base')
+  await runGit(root, ['-c', 'core.hooksPath=/dev/null', 'worktree', 'add', '--detach', target, head], [0], gitCommitTimeoutMs)
+}
+
+export async function gitRemoveWorktree(root: string, path: string): Promise<void> {
+  const target = outsideWorktree(root, path)
+  await runGit(root, ['worktree', 'remove', '--force', target], [0], gitCommitTimeoutMs)
+}
+
+export async function gitWorkspaceChanges(path: string, baseHead: string, signal?: AbortSignal): Promise<GitWorkspaceChanges> {
+  const root = await repositoryRoot(path, signal)
+  const head = await runGit(root, ['rev-parse', '--verify', 'HEAD'], [0], gitTimeoutMs, signal)
+  if (head.stdout.trim() !== baseHead) throw new Error('The isolated workspace HEAD changed')
+  const entries = await workspaceStatus(root, signal, true)
+  if (entries.length > 200) throw new Error('An isolated workspace can change at most 200 files')
+  const fileChanges: GitWorkspaceFileChange[] = []
+  for (const { status, path } of entries) {
+    assertExplicitPath(path)
+    if (path.includes('\\') || path.includes(':') || !['??', ' M', ' D'].includes(status)) {
+      throw new Error('Unsupported, ignored or staged workspace change: ' + path)
+    }
+    await safeResolveRegularPath(root, path)
+    fileChanges.push({ path, status: status === '??' ? 'A' : status === ' D' ? 'D' : 'M' })
+  }
+  const tracked = await runGit(root, ['diff', '--no-ext-diff', '--no-textconv', '--no-renames', 'HEAD'], [0], gitTimeoutMs, signal)
+  let diff = tracked.stdout
+  for (const file of fileChanges) {
+    if (file.status !== 'A' || diff.length > maxGitOutputSize) continue
+    const handle = await open(resolve(root, file.path), 'r')
+    try {
+      const { buffer, bytesRead } = await handle.read(Buffer.alloc(maxGitOutputSize + 1), 0, maxGitOutputSize + 1, 0)
+      const text = buffer.toString('utf8', 0, bytesRead)
+      diff += '--- /dev/null\n+++ b/' + file.path + '\n' + (text.includes('\0') ? '[binary file]' : '+' + text.split('\n').join('\n+')) + '\n'
+    } finally { await handle.close() }
+  }
+  return { fileChanges, changedFiles: fileChanges.map(file => file.path), diff: truncateOutput(diff.trimEnd(), maxGitOutputSize - 32) }
 }

@@ -52,6 +52,31 @@ describe('parallel agent result snapshots', () => {
     }
     expect(parseParallelAgentsView({ id: 'call', parameters: JSON.stringify({ tasks: ['a'], extra: true }) })).toBeNull()
   })
+  it('accepts isolated workspace mode and validates workspace state', () => {
+    const parameters = JSON.stringify({ tasks: ['Implement feature'], workspace_mode: 'isolated' })
+    const workspace = {
+      workspaceId: 'workspace-1', taskId: 'task-1', status: 'active', changedFiles: ['src/feature.ts'],
+      baseHead: 'a'.repeat(40), diff: '--- a/src/feature.ts\n+++ b/src/feature.ts',
+    }
+    const pending = parseParallelAgentsView({ id: 'call', parameters })
+    expect(pending).toMatchObject({ workspaceMode: 'isolated', finished: false })
+    const value = parseParallelAgentsView({
+      id: 'call', parameters,
+      result: JSON.stringify({ workspace_mode: 'isolated', success: true, results: [{ ...result(0), workspace }] }),
+    })
+    expect(value?.agents[0]).toMatchObject({ workspaceId: 'workspace-1', workspaceStatus: 'active', changedFiles: ['src/feature.ts'], workspaceDiff: workspace.diff })
+
+    const failed = { ...result(0, 'failed'), workspace }
+    const partial = { id: 'call', parameters, resultError: true, result: JSON.stringify({ success: false, results: [failed] }) }
+    expect(parseParallelAgentsView(partial)?.agents[0].workspaceStatus).toBe('active')
+    expect(parseParallelAgentsView(input([failed], ['Read']))).toBeNull()
+    expect(parseParallelAgentsView({ ...partial, result: JSON.stringify({ success: false, results: [{ ...failed, taskId: 'other' }] }) })).toBeNull()
+    const invalid = { ...workspace, status: 'merged' }
+    expect(parseParallelAgentsView({
+      id: 'call', parameters,
+      result: JSON.stringify({ success: true, results: [{ ...result(0), workspace: invalid }] }),
+    })).toBeNull()
+  })
   it('rejects non-text reports and invalid metadata at the IPC boundary', () => {
     for (const change of [{ report: {} }, { error: [] }, { truncated: 'yes' }, { agentId: null }, { index: 0.5 }]) {
       const value = input()

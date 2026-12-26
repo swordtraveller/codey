@@ -53,6 +53,8 @@ export type AgentOrchestrator<T> = Readonly<{
     taskIds: readonly string[]
     timeoutMs: number
     concurrency?: number
+    /** Optional per-batch capability grant; the default remains the kernel's child tool set. */
+    childTools?: readonly string[]
     metadata: M
     acceptance?: Readonly<{ evaluate: AcceptanceEvaluator<T>; maxRevisionAttempts: number }>
     execute: AgentExecutionPort<M, T>
@@ -86,6 +88,8 @@ export function createAgentOrchestrator<T>(dependencies: AgentOrchestratorDepend
       taskIds: readonly string[]
       timeoutMs: number
       concurrency?: number
+      /** Explicit per-batch capability grant; omitted batches retain the default child set. */
+      childTools?: readonly string[]
       metadata: M
       acceptance?: Readonly<{ evaluate: AcceptanceEvaluator<T>; maxRevisionAttempts: number }>
       execute: AgentExecutionPort<M, T>
@@ -138,7 +142,9 @@ export function createAgentOrchestrator<T>(dependencies: AgentOrchestratorDepend
           let failure: string | undefined
           let acceptanceReview: AcceptanceReview | undefined
           try {
-            child = dependencies.runtime.spawn(input.parentAgentId, { tools: dependencies.childTools, timeoutMs: input.timeoutMs })
+            child = dependencies.runtime.spawn(input.parentAgentId, {
+              tools: input.childTools ?? dependencies.childTools, timeoutMs: input.timeoutMs,
+            })
             const childScope = child
             const abortChild = () => {
               try { dependencies.runtime.cancel(childScope.agentId) } catch { /* Already terminal. */ }
@@ -169,9 +175,20 @@ export function createAgentOrchestrator<T>(dependencies: AgentOrchestratorDepend
                   chargeAttempt: () => child!.chargeAttempt(),
                   reserveTokens: (tokensIn, tokensOut) => child!.reserveTokens(tokensIn, tokensOut),
                 })
-                acceptanceReview = await reviewAcceptance({
-                  taskId, goal: task, result: { state: 'completed', value: output.value }, artifacts,
-                }, input.acceptance.evaluate, reviewBudget)
+                try {
+                  acceptanceReview = await reviewAcceptance({
+                    taskId, goal: task, result: { state: 'completed', value: output.value }, artifacts,
+                  }, input.acceptance.evaluate, reviewBudget)
+                } catch (cause) {
+                  if (context.signal.aborted || child.signal.aborted) throw cause
+                  const detail = cause instanceof Error ? cause.message : 'Unknown acceptance review error'
+                  acceptanceReview = {
+                    decision: 'human_review',
+                    rationale: 'Automatic acceptance review unavailable: ' + detail.slice(0, 400),
+                    evidence: [{ source: 'task-result', detail: 'The agent produced a result, but its automatic acceptance review could not be completed.' }],
+                    risks: ['Manual verification is required; the result was not automatically accepted.'],
+                  }
+                }
                 if (acceptanceReview.decision === 'revise') {
                   acceptanceFeedback = acceptanceReview.feedback
                   failure = acceptanceFeedback

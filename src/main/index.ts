@@ -1,4 +1,4 @@
-import { createProjectAgentRuntime, parallelAgentTools, reportReader } from './parallel-agents'
+import { createProjectAgentRuntime, parallelAgentTools, reportReader, workspaceReader } from './parallel-agents'
 import { RunCheckpoint, removeRunSnapshot, snapshotMessages } from './run-checkpoint'
 import { finishConversationRun, runCheckpointPath } from './workspace'
 import { abortable } from './abortable'
@@ -363,7 +363,8 @@ async function fileExists(path: string): Promise<boolean> {
  *  generic note. Keys are tool function names. */
 const toolReturnsNotes: Record<string, string> = {
   read_agent_report: 'Original text from this run, with a next_offset cursor or null at the end.',
-  parallel_agents: 'Ordered read-only reports: each result includes index, agentId, state and a report preview or error. Follow next_offset on truncated previews with read_agent_report. Successful reports are retained on partial failure.',
+  read_agent_workspace: 'Current-turn workspace status, changed paths and optional diff preview. Explicitly apply or discard; unapplied worktrees are removed at turn end.',
+  parallel_agents: 'Ordered reports with optional isolated workspace previews: each result includes index, agentId, state and a report preview or error. Follow next_offset on truncated previews with read_agent_report. Successful reports are retained on partial failure.',
   file_read: 'The UTF-8 text content of the file.',
   file_write: 'Confirmation that the file was written.',
   file_patch: 'Confirmation that the snippet was replaced.',
@@ -438,7 +439,7 @@ async function buildToolHelpSnapshot(projectRoot?: string): Promise<ToolHelpSnap
     pythonEnvironmentFolderId: 'folder-id',
     conversations: [],
   }
-  const tools = [...parallelAgentTools(defaultAgentLimitsConfig.modelRequestsPerRound - 1), reportReader, ...createHotLongTermTools({ ...defaultContextManagementConfig, layeredEnabled: true }), ...createAgentTools(
+  const tools = [...parallelAgentTools(defaultAgentLimitsConfig.modelRequestsPerRound - 1), reportReader, workspaceReader, ...createHotLongTermTools({ ...defaultContextManagementConfig, layeredEnabled: true }), ...createAgentTools(
     sampleProject,
     true,
     // Show run_command in the help viewer: an enabled sample config with no

@@ -68,11 +68,13 @@ export function validateAcceptanceReview<T>(
     if (!item || typeof item !== 'object' || Array.isArray(item)) throw new Error('Invalid acceptance evidence')
     const entry = item as Record<string, unknown>
     nonEmptyText(entry.detail, 'evidence detail')
-    if (entry.source === 'task-result') {
-      if (entry.artifactId !== undefined) throw new Error('Task-result evidence cannot reference an artifact')
+    // Some models attach a valid artifactId but leave source at task-result.
+    // Canonicalize that unambiguous case while still binding the reference to this task.
+    if (entry.source === 'task-result' && entry.artifactId === undefined) {
       return Object.freeze({ source: 'task-result', detail: entry.detail })
     }
-    if (entry.source === 'artifact' && typeof entry.artifactId === 'string' && artifactIds.has(entry.artifactId)) {
+    if ((entry.source === 'artifact' || entry.source === 'task-result')
+      && typeof entry.artifactId === 'string' && artifactIds.has(entry.artifactId)) {
       return Object.freeze({ source: 'artifact', detail: entry.detail, artifactId: entry.artifactId })
     }
     throw new Error('Acceptance evidence references an unavailable artifact')
@@ -82,9 +84,10 @@ export function validateAcceptanceReview<T>(
   if (review.decision === 'revise') {
     nonEmptyText(review.feedback, 'feedback')
     feedback = review.feedback
-  } else if (review.feedback !== undefined) {
-    nonEmptyText(review.feedback, 'feedback')
+  } else if (typeof review.feedback === 'string' && review.feedback.trim()) {
     feedback = review.feedback
+  } else if (review.feedback !== undefined && typeof review.feedback !== 'string') {
+    throw new Error('Acceptance review feedback must be text')
   }
 
   return Object.freeze({

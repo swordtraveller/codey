@@ -206,7 +206,7 @@ describe('governed agent batches', () => {
   })
 
 
-  it('fails closed when the acceptance evaluator errors without spending revision retries', async () => {
+  it('preserves completed output and marks an evaluator error for human review without retrying', async () => {
     const kernel = createCodeyKernel<string>({ agent: runtime(), childTools: ['read'], maxConcurrency: 1 })
     const lifecycle: unknown[] = []
     kernel.events.subscribe(({ event }) => { if (event.type === 'agent-finished') lifecycle.push(event) })
@@ -216,7 +216,13 @@ describe('governed agent batches', () => {
       acceptance: { maxRevisionAttempts: 2, evaluate: () => { throw new Error('review service unavailable') } },
       execute: () => Promise.resolve({ value: 'completed output' }),
     })
-    expect(batch.results[0]).toMatchObject({ state: 'failed', attempts: 1, error: 'review service unavailable' })
-    expect(lifecycle).toMatchObject([{ state: 'failed', error: 'review service unavailable' }])
+    expect(batch.results[0]).toMatchObject({
+      state: 'failed', attempts: 1, error: expect.stringContaining('Automatic acceptance review unavailable'),
+      value: { value: 'completed output', acceptanceReview: { decision: 'human_review' } },
+    })
+    expect(lifecycle).toMatchObject([{
+      state: 'completed', error: expect.stringContaining('Automatic acceptance review unavailable'),
+      acceptanceReview: { decision: 'human_review' }, value: 'completed output',
+    }])
   })
 })

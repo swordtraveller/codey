@@ -13,6 +13,7 @@ import { TaskRunJournal } from '../src/main/task-run-journal'
 import { turnTokenUsage } from '../src/shared/conversation-turn'
 import type { TaskRunEvent } from '../src/shared/task-run'
 import { defaultContextManagementConfig, defaultModelConfig, type Project } from '../src/shared/types'
+import { initializeGitRepository, runGit } from './helpers'
 
 vi.setConfig({ testTimeout: 30_000 })
 vi.mock('electron', () => ({ app: { isPackaged: true, getPath: () => '.agent_tmp/test-logs/parallel' } }))
@@ -90,7 +91,14 @@ function setup(modelRequestsPerRound = 25, tokensPerRound?: number, acceptanceEv
   return { kernel, parallelAgents, controller, run, execute, project, runId }
 }
 
-describe('Parallel read-only agents', () => {
+async function commitBaseline() {
+  await writeFile(join(path, '.gitignore'), 'events.jsonl\n')
+  initializeGitRepository(path)
+  runGit(path, 'add', 'example.ts', '.gitignore')
+  runGit(path, 'commit', '-m', 'test baseline')
+}
+
+describe('Parallel agents', () => {
   it.each([true, false])('registers a pending snapshot before the first visible card (stream=%s)', async (streaming) => {
     const { kernel, run, runId } = setup()
     const message = { tool_calls: [batch('early task')] }
@@ -287,6 +295,9 @@ describe('Parallel read-only agents', () => {
   })
 
   it('advertises only the concurrency supported by both remaining budgets', () => {
+    expect(parallelAgentTools(7)[0].function.parameters.properties.workspace_mode.enum).toEqual(['read-only'])
+    expect(parallelAgentTools(8)[0].function.parameters.properties.workspace_mode.enum).toContain('isolated')
+    expect(parallelAgentTools(25, 6, false)[0].function.parameters.properties.workspace_mode.enum).toEqual(['read-only'])
     expect(parallelAgentTools(2)).toEqual([])
     expect(parallelAgentTools(10, 0)).toEqual([])
     for (const [requests, children, max] of [[6, 6, 0], [7, 6, 1], [13, 6, 2], [19, 6, 3], [60, 1, 1]]) {
@@ -294,6 +305,12 @@ describe('Parallel read-only agents', () => {
       if (max === 0) expect(tools).toEqual([])
       else expect(tools[0].function.parameters.properties.tasks.maxItems).toBe(max)
     }
+  })
+
+  it('reserves a parent tool request for applying an isolated result before the final response', async () => {
+    const { kernel, parallelAgents } = setup(7)
+    await expect(parallelAgents.execute(call('parallel_agents', { tasks: ['Edit'], workspace_mode: 'isolated' }))).rejects.toThrow('Only 0 child agents')
+    kernel.finish(kernel.root.agentId, 'completed')
   })
 
   it('overlaps real child loops, isolates histories and returns ordered reports with one parent request reserved', async () => {
@@ -316,8 +333,11 @@ describe('Parallel read-only agents', () => {
     expect(snapshot).toMatchObject({ finished: false, agents: [{ state: 'running' }, { state: 'running' }] })
     const read = () => reply({ tool_calls: [call('file_read', { folder_id: 'folder', path: 'example.ts' })] })
     waiting.get('second')!(read())
-    await vi.waitFor(() => expect(kernel.snapshots()[2].state).toBe('completed'), { timeout: 5_000 })
-    expect(snapshot).toMatchObject({ finished: false, agents: [{ state: 'running' }, { state: 'completed', report: 'report-second' }] })
+    // Runtime completion precedes the asynchronous agent-finished progress event.
+    await vi.waitFor(() => {
+      expect(kernel.snapshots()[2].state).toBe('completed')
+      expect(snapshot).toMatchObject({ finished: false, agents: [{ state: 'running' }, { state: 'completed', report: 'report-second' }] })
+    }, { timeout: 5_000 })
     waiting.get('first')!(read())
     const result = await pending
     expect(result.error).toBeUndefined()
@@ -346,6 +366,84 @@ describe('Parallel read-only agents', () => {
     expect(states.every(e => e.parentAgentId === kernel.root.agentId && e.toolCallId === 'call-0')).toBe(true)
     expect(new Set(events.filter(e => e.type === 'model-call').map(e => e.agentId)).size).toBe(3)
     expect(turnTokenUsage(events, 'run')).toEqual({ totalTokens: 60, partial: false })
+    kernel.finish(kernel.root.agentId, 'completed')
+  })
+
+  it.each([false, true])('finalizes isolated worktrees and saved cards across a full turn (cancel=%s)', async cancel => {
+    await commitBaseline()
+    const { kernel, controller, run, runId } = setup()
+    const parentTools: string[][] = []
+    let cleanBeforeApply = false
+    vi.stubGlobal('fetch', vi.fn(async (_url, init) => {
+      const body: RequestBody = JSON.parse(init.body)
+      const tools = body.messages.filter(message => message.role === 'tool')
+      if (!body.messages.some(message => message.content === 'parent-only')) {
+        if (tools.length) return reply({ content: 'Implemented the new file.' })
+        const name = body.messages.some(m => m.content === 'left.ts') ? 'left.ts' : 'right.ts'
+        return reply({ tool_calls: [call('file_write', { folder_id: 'folder', path: name, content: name })] })
+      }
+      parentTools.push(toolNames(body))
+      if (!tools.length) return reply({ tool_calls: [call('parallel_agents', {
+        tasks: ['left.ts', 'right.ts'], workspace_mode: 'isolated',
+      })] })
+      if (tools.length === 1) {
+        cleanBeforeApply = !runGit(path, 'status', '--porcelain').trim()
+        const workspace = JSON.parse(tools[0].content).results[0].workspace
+        return reply({ tool_calls: [call('read_agent_workspace', { workspace_id: workspace.workspaceId, action: 'apply' }, 1)] })
+      }
+      return reply({ content: 'Done.' })
+    }))
+    const result = await run(undefined, async messages => {
+      if (cancel && messages.some(m => m.role === 'tool' && m.content?.includes('workspaceId'))) controller.abort()
+    })
+    expect(result.error).toBeUndefined()
+    expect(Boolean(result.stopped)).toBe(cancel)
+    expect(result.writtenFiles).toEqual(cancel ? [] : [join(path, 'left.ts')])
+    if (!cancel) {
+      expect(parentTools[1]).toContain('read_agent_workspace')
+      expect(cleanBeforeApply).toBe(true)
+      expect(await readFile(join(path, 'left.ts'), 'utf8')).toBe('left.ts')
+    } else expect(runGit(path, 'status', '--porcelain').trim()).toBe('')
+    await expect(readFile(join(path, 'right.ts'))).rejects.toMatchObject({ code: 'ENOENT' })
+    expect(runGit(path, 'worktree', 'list', '--porcelain').match(/^worktree /gm)).toHaveLength(1)
+    const states = [cancel ? 'discarded' : 'applied', 'discarded']
+    expect(parallelAgentsProgress.get(runId, 'call-0')?.agents.map(agent => agent.workspaceStatus)).toEqual(states)
+    const [saved] = result.timeline.flatMap(item => item.type === 'block' && item.block.type === 'function_call' &&
+      item.block.name === 'parallel_agents' ? [JSON.parse(item.block.result!)] : [])
+    expect(saved.results).toMatchObject(states.map(status => ({ workspace: { status, diff: expect.stringContaining('.ts') } })))
+    const original = result.agentMessages.find(m => m.role === 'tool')!
+    expect(JSON.parse(original.content!).results[0].workspace.status).toBe('active')
+    if (!cancel) kernel.finish(kernel.root.agentId, 'completed')
+  })
+
+  it('gives isolated children write access only inside their own worktree', async () => {
+    const { kernel, parallelAgents } = setup()
+    await commitBaseline()
+    const requests: RequestBody[] = []
+    vi.stubGlobal('fetch', vi.fn(async (_url, init) => {
+      const body: RequestBody = JSON.parse(init.body)
+      requests.push(body)
+      const toolMessages = body.messages.filter(message => message.role === 'tool')
+      if (!toolMessages.length) {
+        return reply({ tool_calls: [call('file_write', { folder_id: 'folder', path: 'generated.ts', content: 'export const generated = true\\n' })] })
+      }
+      return reply({ content: 'Implemented the requested file.' })
+    }))
+
+    const output = JSON.parse(await parallelAgents.execute(call('parallel_agents', {
+      tasks: ['Create generated.ts'], workspace_mode: 'isolated',
+    })))
+    expect(output.success).toBe(true)
+    expect(output.workspace_mode).toBe('isolated')
+    expect(output.results[0].workspace).toMatchObject({ status: 'active', changedFiles: ['generated.ts'] })
+    await expect(readFile(join(path, 'generated.ts'), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' })
+    expect(toolNames(requests[0])).toEqual(expect.arrayContaining(['file_write', 'file_patch', 'file_read', 'directory_list', 'project_search_text', 'project_tree']))
+    expect(toolNames(requests[0])).not.toContain('command_run')
+
+    const workspaceId = output.results[0].workspace.workspaceId
+    const applied = JSON.parse(await parallelAgents.execute(call('read_agent_workspace', { workspace_id: workspaceId, action: 'apply' })))
+    expect(applied.status).toBe('applied')
+    expect(await readFile(join(path, 'generated.ts'), 'utf8')).toBe('export const generated = true\\n')
     kernel.finish(kernel.root.agentId, 'completed')
   })
 
@@ -424,7 +522,8 @@ describe('Parallel read-only agents', () => {
       goal: 'Review the endpoint implementation', state: 'completed',
       result: { report: 'Completed report with implementation evidence.' },
     })
-    const reviewEvents = journal.all().filter((event): event is Extract<TaskRunEvent, { type: 'model-call' }> =>
+    const reopened = await TaskRunJournal.open(join(path, 'events.jsonl'))
+    const reviewEvents = reopened.all().filter((event): event is Extract<TaskRunEvent, { type: 'model-call' }> =>
       event.type === 'model-call' && event.purpose === 'acceptance')
     expect(reviewEvents.map(event => event.phase)).toEqual(['started', 'finished'])
     expect(reviewEvents[0]).toMatchObject({ agentId: expect.any(String), reservedTokens: expect.any(Number) })
@@ -469,7 +568,7 @@ describe('Parallel read-only agents', () => {
     kernel.finish(kernel.root.agentId, 'completed')
   })
 
-  it('records acceptance evaluator errors as failed subagent results', async () => {
+  it('preserves reports when acceptance evaluation fails and surfaces human review', async () => {
     const { kernel } = setup()
     const batchResult = await kernel.orchestrator.runBatch({
       toolCallId: 'acceptance-error', parentAgentId: kernel.root.agentId, parentTaskId: 'task',
@@ -477,9 +576,12 @@ describe('Parallel read-only agents', () => {
       acceptance: { maxRevisionAttempts: 1, evaluate: () => { throw new Error('review unavailable') } },
       execute: () => Promise.resolve({ value: { report: 'Completed report.' } }),
     })
-    expect(batchResult.results[0]).toMatchObject({ state: 'failed', attempts: 1 })
+    expect(batchResult.results[0]).toMatchObject({
+      state: 'failed', attempts: 1, value: { value: { report: 'Completed report.' }, acceptanceReview: { decision: 'human_review', rationale: expect.stringContaining('review unavailable') } },
+    })
     expect(journal.all().filter(event => event.type === 'subagent').at(-1)).toMatchObject({
-      type: 'subagent', state: 'failed', error: 'review unavailable',
+      type: 'subagent', state: 'failed', report: 'Completed report.',
+      error: expect.stringContaining('review unavailable'),
     })
     kernel.finish(kernel.root.agentId, 'completed')
   })

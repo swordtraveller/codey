@@ -24,6 +24,7 @@ import {
   maxOutputSize,
   runPythonScript,
   safeResolveExistingPath,
+  safeResolveRegularPath,
   safeResolveWritablePath,
   truncateOutput,
 } from './sandbox'
@@ -36,6 +37,9 @@ import {
   startFrontendServer,
   stopFrontendServer,
 } from './frontend-runtime'
+
+export const readTools = ['directory_list', 'project_tree', 'project_search_text', 'file_read'] as const
+export const isolatedWriteTools = [...readTools, 'file_write', 'file_patch'] as const
 
 export type ToolCall = {
   id: string
@@ -458,6 +462,7 @@ export async function runAgentTool(
   writtenFiles: string[],
   runtime?: {
     conversationId: string
+    isolatedWorkspace?: boolean
     signal?: AbortSignal
     onToolsetUnlocked?: (keyword: string) => void
     onReviewTrail?: (toolCallId: string, steps: CommandReviewStep[]) => void
@@ -795,6 +800,10 @@ export async function runAgentTool(
 
   const { folderId, path } = requirePathArguments(args)
   const folder = getFolder(project, folderId)
+  if (runtime?.isolatedWorkspace && ['file_write', 'file_patch'].includes(toolCall.function.name)) {
+    assertAgentPath(path)
+    await safeResolveRegularPath(folder.path, path)
+  }
 
   if (toolCall.function.name === 'directory_list') {
     const target = await resolveFolderPath(folder, path, false)

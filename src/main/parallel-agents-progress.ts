@@ -14,7 +14,9 @@ export class ParallelAgentsProgressStore {
       // Streaming providers can revise arguments before execution. Keep open viewers
       // attached to the same object, with a new revision for the revised task list.
       if (existing.agents.every(agent => agent.state === 'pending') &&
-          JSON.stringify(existing.agents.map(agent => agent.task)) !== JSON.stringify(snapshot.agents.map(agent => agent.task))) {
+          (existing.workspaceMode !== snapshot.workspaceMode ||
+            JSON.stringify(existing.agents.map(agent => agent.task)) !== JSON.stringify(snapshot.agents.map(agent => agent.task)))) {
+        existing.workspaceMode = snapshot.workspaceMode
         existing.agents = snapshot.agents
         existing.revision++
       }
@@ -36,6 +38,22 @@ export class ParallelAgentsProgressStore {
     batch.revision++
     batch.finished = batch.agents.every((agent) => agent.state !== 'pending' && agent.state !== 'running')
     if (batch.finished) this.prune()
+  }
+
+  // A finished task can still have an outstanding change set. Keep the original
+  // viewer, even if the provider has since reused the tool call ID.
+  updateWorkspace(batch: ParallelAgentsViewData, index: number, update: {
+    workspaceId: string
+    workspaceStatus: NonNullable<ParallelAgentView['workspaceStatus']>
+    changedFiles: string[]
+    workspaceDiff?: string
+  }): void {
+    const agent = batch.agents[index]
+    if (!agent || agent.workspaceId !== update.workspaceId) return
+    agent.workspaceStatus = update.workspaceStatus
+    agent.changedFiles = update.changedFiles
+    if (update.workspaceDiff !== undefined) agent.workspaceDiff = update.workspaceDiff
+    batch.revision++
   }
 
   finish(runId: string, id: string, state: Exclude<AgentState, 'running' | 'completed'>): void {

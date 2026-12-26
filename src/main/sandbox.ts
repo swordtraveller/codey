@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process'
-import { access, mkdir, realpath, writeFile } from 'node:fs/promises'
+import { access, lstat, mkdir, realpath, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute, relative, resolve, win32 } from 'node:path'
 
 export type SandboxProcessResult = {
@@ -292,6 +292,29 @@ async function nearestExistingPath(target: string): Promise<string> {
       current = parent
     }
   }
+}
+
+/** Isolated edits cannot traverse links, including dangling symlinks, or modify
+ * a second hard-linked file. Missing components are allowed for new files. */
+export async function safeResolveRegularPath(projectRoot: string, inputPath: string): Promise<string> {
+  const root = await realpath(projectRoot)
+  const target = safeResolvePath(root, inputPath)
+  const nonCanonical = process.platform === 'win32' && relative(root, target).split(/[\\/]/).some(part => /[. ]$/.test(part))
+  if (target === root || inputPath.includes(':') || nonCanonical) throw new Error('Expected a regular file path')
+  let current = root
+  for (const part of relative(root, target).split(/[\\/]/)) {
+    current = resolve(current, part)
+    try {
+      const info = await lstat(current)
+      if (info.isSymbolicLink() || (current === target ? !info.isFile() || info.nlink !== 1 : !info.isDirectory())) {
+        throw new Error('Isolated edits require regular files without links: ' + inputPath)
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') break
+      throw error
+    }
+  }
+  return target
 }
 
 export async function safeResolveWritablePath(

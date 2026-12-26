@@ -28,7 +28,7 @@ export function ParallelAgentsToolCard({ block, snapshot, runId }: {
       },
     })
   }, [runId, block.id, snapshot.finished, key])
-  const data = snapshot.finished ? snapshot : live?.key === key ? live.data : snapshot
+  const data = !snapshot.finished && live?.key === key ? live.data : snapshot
   const completed = data.agents.filter((agent) => agent.state === 'completed').length
   const open = async (): Promise<void> => {
     setError(false)
@@ -39,7 +39,7 @@ export function ParallelAgentsToolCard({ block, snapshot, runId }: {
   }
   return <div className="parallel-agents-tool-card">
     <div className="parallel-agents-card-bar">
-      <span><strong>{block.name}</strong><span className="parallel-agents-card-count">{t('parallelAgentsProgress', { completed, total: data.agents.length })}</span></span>
+      <span><strong>{block.name}</strong><span className="parallel-agents-card-count">{t('parallelAgentsProgress', { completed, total: data.agents.length })}</span>{data.workspaceMode === 'isolated' && <span className="parallel-agents-workspace-mode">{t('parallelAgentsWorkspaceIsolated')}</span>}</span>
       <button type="button" disabled={opening} onClick={() => void open()}>{t('parallelAgentsOpen')} <span aria-hidden="true">↗</span></button>
     </div>
     {data.agents.some(agent => agent.acceptanceReview || agent.acceptanceRetrying) && <div className="parallel-agents-acceptance">

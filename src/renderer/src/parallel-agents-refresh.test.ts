@@ -1,14 +1,14 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { startParallelAgentsRefresh, PARALLEL_AGENTS_REFRESH_MS } from './parallel-agents-refresh'
+import { isParallelAgentsWindowComplete, startParallelAgentsRefresh, PARALLEL_AGENTS_REFRESH_MS } from './parallel-agents-refresh'
 import type { ParallelAgentsViewData } from '../../shared/parallel-agents-view'
 
 const snapshot = (revision = 0, finished = false): ParallelAgentsViewData => ({ id: 'call', agents: [], revision, finished })
-function setup(read = vi.fn<(_revision?: number) => Promise<ParallelAgentsViewData | null>>().mockResolvedValue(null)) {
+function setup(read = vi.fn<(_revision?: number) => Promise<ParallelAgentsViewData | null>>().mockResolvedValue(null), isComplete?: typeof isParallelAgentsWindowComplete) {
   let visible = true
   let listener: () => void = () => undefined
   const unsubscribe = vi.fn()
   const onData = vi.fn(), onError = vi.fn()
-  const stop = startParallelAgentsRefresh({ read, onData, onError,
+  const stop = startParallelAgentsRefresh({ isComplete, read, onData, onError,
     isVisible: () => visible,
     onVisibilityChange: callback => { listener = callback; return unsubscribe },
   })
@@ -80,5 +80,19 @@ it('retries transient errors at the normal interval and keeps the last revision'
   await vi.advanceTimersByTimeAsync(PARALLEL_AGENTS_REFRESH_MS)
   expect(read).toHaveBeenNthCalledWith(3, 3)
   expect(view.onError).toHaveBeenLastCalledWith(false)
+  view.stop()
+})
+
+it('keeps the viewer polling completed tasks until their changes are resolved', async () => {
+  vi.useFakeTimers()
+  const agent = { index: 0, agentId: 'a', task: 'Edit', state: 'completed', truncated: false } as const
+  const active = { ...snapshot(1, true), agents: [{ ...agent, workspaceStatus: 'active' }] }
+  const applied = { ...snapshot(2, true), agents: [{ ...agent, workspaceStatus: 'applied' }] }
+  const read = vi.fn().mockResolvedValueOnce(active).mockResolvedValue(applied)
+  const view = setup(read, isParallelAgentsWindowComplete)
+  await vi.advanceTimersByTimeAsync(60_000)
+  expect(read).toHaveBeenCalledTimes(2)
+  expect(read).toHaveBeenLastCalledWith(1)
+  expect(view.onData).toHaveBeenLastCalledWith(applied)
   view.stop()
 })

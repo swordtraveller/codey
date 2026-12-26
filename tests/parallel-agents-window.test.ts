@@ -117,3 +117,25 @@ it('lets only the main window poll existing, run-scoped progress with version ch
   parent.destroy()
   expect(() => read(event, 'run-a', input.id)).toThrow('owner')
 })
+
+it('follows a completed batch until apply, without attaching stale cards to a different workspace', () => {
+  const parent = new BrowserWindow()
+  const progress = new ParallelAgentsProgressStore()
+  registerParallelAgentsWindow({ getMainWindow: () => parent, loadRenderer: vi.fn(), icon: '', progress })
+  const parameters = JSON.stringify({ tasks: ['Edit'], workspace_mode: 'isolated' })
+  const live = progress.track('run', parseParallelAgentsView({ id: input.id, parameters })!)
+  progress.update('run', input.id, 0, { state: 'completed', workspaceId: 'w', workspaceStatus: 'active' })
+  const open = (workspaceId: string) => {
+    const workspace = { workspaceId, taskId: 't', baseHead: 'a'.repeat(40), changedFiles: ['x.ts'], status: 'active' }
+    const result = JSON.stringify({ success: true, workspace_mode: 'isolated', results: [{ index: 0, agentId: 'a', state: 'completed', workspace }] })
+    ipc.handlers.get('parallel-agents:open')!({ sender: parent.webContents }, { id: input.id, runId: 'run', parameters, result })
+  }
+  const read = ipc.handlers.get('parallel-agents:data')!
+  open('w')
+  const event = { sender: windows()[1].webContents }
+  const revision = read(event).revision
+  progress.updateWorkspace(live, 0, { workspaceId: 'w', workspaceStatus: 'applied', changedFiles: ['x.ts'] })
+  expect(read(event, revision)).toMatchObject({ agents: [{ workspaceStatus: 'applied' }] })
+  open('stale')
+  expect(read({ sender: windows()[2].webContents })).toMatchObject({ agents: [{ workspaceStatus: 'unavailable' }] })
+})

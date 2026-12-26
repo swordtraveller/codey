@@ -4,6 +4,8 @@ import { isDagSnapshot, type DagSnapshot } from './dag'
 import { isTodoSnapshot, type TodoSnapshot } from './todo'
 import { taskStates, type TaskState } from './task-state'
 
+const modelCallPurposes = ['audit', 'acceptance'] as const
+
 export type TaskRunAcceptanceReview = Readonly<{
   decision: 'pass' | 'revise' | 'human_review'
   rationale: string
@@ -40,7 +42,7 @@ export type RunEventPayload = { agentId?: string } & (
     durationMs?: number
     firstTokenMs?: number
     usage?: ModelUsage
-    purpose?: 'audit' | 'acceptance'
+    purpose?: (typeof modelCallPurposes)[number]
     reservedTokens?: number
   }
   | { type: 'tool-call'; toolCallId: string; name: string; path?: string; phase: 'started' | 'finished'; failed?: boolean; cancelled?: boolean }
@@ -107,7 +109,7 @@ export function isTaskRunEvent(value: unknown): value is TaskRunEvent {
     case 'model-call': return text('callId') && text('model') && Number.isInteger(event.requestIndex)
       && ['started', 'finished', 'failed'].includes(String(event.phase)) && optionalText('reason') && optionalText('provider')
       && optionalText('modelName') && optionalText('modelLabel') && optionalText('modelId') && optionalText('providerId')
-      && optionalCount('reservedTokens') && (event.purpose === undefined || event.purpose === 'audit')
+      && optionalCount('reservedTokens') && (event.purpose === undefined || modelCallPurposes.some(purpose => event.purpose === purpose))
       && (event.usage === undefined || isModelUsage(event.usage))
       && (event.attempt === undefined || (Number.isInteger(event.attempt) && Number(event.attempt) > 0))
       && (event.durationMs === undefined || (typeof event.durationMs === 'number' && Number.isFinite(event.durationMs) && event.durationMs >= 0))
