@@ -380,6 +380,22 @@ function readAgentLimitsGlobal(stored: StoredAppConfig): AgentLimitsConfig {
     : { ...defaultAgentLimitsConfig }
 }
 
+function normalizeStoredAgentProfiles(
+  value: unknown,
+  targets: { providers: ProviderConfig[]; modelDefinitions: ModelDefinition[]; models: ModelLink[]; modelGroups: ModelGroupConfig[] },
+): { profiles: AppConfig['agentProfiles']; needsMigration: boolean } {
+  if (!isValidAgentProfiles(value)) return { profiles: [], needsMigration: true }
+
+  let needsMigration = false
+  const profiles = value.map((profile) => {
+    if (!profile.modelTargetId || resolveModelTarget(targets, profile.modelTargetId)) return profile
+    needsMigration = true
+    const { modelTargetId: _missingTarget, ...unboundProfile } = profile
+    return unboundProfile
+  })
+  return { profiles, needsMigration }
+}
+
 function readCommandExecutionGlobal(stored: StoredAppConfig): CommandExecutionConfig {
   const normalized = { ...normalizeCommandExecutionConfig(stored.commandExecutionGlobal ?? undefined), review: null }
   return isValidCommandExecutionConfig(normalized)
@@ -390,7 +406,6 @@ function readCommandExecutionGlobal(stored: StoredAppConfig): CommandExecutionCo
 export async function readConfig(): Promise<AppConfig> {
   try {
     const stored = JSON.parse(await readFile(getConfigPath(), 'utf8')) as StoredAppConfig & LegacyStoredConfig
-    const agentProfiles = isValidAgentProfiles(stored.agentProfiles) ? stored.agentProfiles : []
     const notificationSettings = normalizeNotificationSettings(stored.notificationSettings)
     const language = isAppLanguage(stored.language) ? stored.language : defaultAppConfig.language
     const keepAwakeEnabled = stored.keepAwakeEnabled === true
@@ -405,6 +420,8 @@ export async function readConfig(): Promise<AppConfig> {
 
     if (Array.isArray(stored.modelConfigs) || stored.providers !== undefined || stored.models !== undefined) {
       const layers = readLayers(stored)
+      const storedProfiles = normalizeStoredAgentProfiles(stored.agentProfiles, layers)
+      const agentProfiles = storedProfiles.profiles
       const contextManagement = normalizeContextManagementConfig(stored.contextManagement)
       const developerMode = stored.developerMode === true
       const commandReviewGlobal = stored.commandReview === undefined
@@ -451,6 +468,7 @@ export async function readConfig(): Promise<AppConfig> {
         stored.defaultSkillIds === undefined ||
         stored.defaultKnowledgeBaseIds === undefined ||
         stored.mcpServers === undefined ||
+        storedProfiles.needsMigration ||
         stored.sidebarSort === undefined ||
         legacyMargin !== undefined ||
         !stored.contextManagement || (stored.modelConfigs ?? []).some((model) =>
@@ -463,7 +481,10 @@ export async function readConfig(): Promise<AppConfig> {
     }
 
     if (!hasLegacySingleModel) {
-      return {
+      const storedProfiles = normalizeStoredAgentProfiles(stored.agentProfiles, {
+        providers: [], modelDefinitions: [], models: [], modelGroups: [],
+      })
+      const config: AppConfig = {
         ...defaultAppConfig,
         contextManagement: normalizeContextManagementConfig(stored.contextManagement),
         language,
@@ -477,16 +498,19 @@ export async function readConfig(): Promise<AppConfig> {
         commandReviewGlobal: stored.commandReview === undefined
           ? { ...defaultAppConfig.commandReviewGlobal }
           : normalizeCommandReviewConfig(stored.commandReview),
-        agentProfiles,
+        agentProfiles: storedProfiles.profiles,
         agentLimitsGlobal: readAgentLimitsGlobal(stored),
         commandExecutionGlobal: readCommandExecutionGlobal(stored),
         defaultSkillIds: normalizeSkillIds(stored.defaultSkillIds),
         defaultKnowledgeBaseIds: normalizeSkillIds(stored.defaultKnowledgeBaseIds),
         mcpServers: normalizeMcpServers(stored.mcpServers),
       }
+      if (storedProfiles.needsMigration) await writeConfig(config)
+      return config
     }
 
     const layers = readLayers({ modelConfigs: [stored as LegacyStoredModel] })
+    const storedProfiles = normalizeStoredAgentProfiles(stored.agentProfiles, layers)
     const migrated = {
       modelConfigs: [],
       providers: layers.providers,
@@ -506,7 +530,7 @@ export async function readConfig(): Promise<AppConfig> {
       commandReviewGlobal: stored.commandReview === undefined
         ? { ...defaultAppConfig.commandReviewGlobal }
         : normalizeCommandReviewConfig(stored.commandReview),
-      agentProfiles,
+      agentProfiles: storedProfiles.profiles,
       agentLimitsGlobal: readAgentLimitsGlobal(stored),
       commandExecutionGlobal: readCommandExecutionGlobal(stored),
       defaultSkillIds: normalizeSkillIds(stored.defaultSkillIds),

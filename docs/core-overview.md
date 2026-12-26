@@ -19,7 +19,13 @@ The host supplies four ports in `execution/agent-engine.ts`:
 
 Pass the kernel's `root` or the scope supplied by `AgentExecutionPort` for shared budgets and permission checks. The desktop's legacy unscoped path has only local limits. Ports must honor `step.signal` and drain required writes before returning. The engine pairs outstanding calls on interruption, returns completed or incomplete text to the caller, and throws on terminal failure. The caller records the final reply and owns scope termination: the desktop run owner for the root, the orchestrator for each child.
 
-`src/main/agent.ts` adapts both root and child `develop()` calls to this loop. `src/main/parallel-agents.ts` supplies the outer `AgentExecutionPort` to the orchestrator, mapping each child result to a report and artifacts. Neither Core execution module imports the desktop adapters.
+`src/main/agent.ts` adapts both root and child `develop()` calls to this loop, and `src/main/parallel-agents.ts` supplies the outer `AgentExecutionPort` to the orchestrator, mapping child results to reports and artifacts. Both desktop adapters consume Core through `src/core/index.ts`; Core stays independent of desktop adapters.
+
+## Integration and compatibility guard
+
+`src/core/index.ts` is the host-neutral public entrypoint. Desktop wiring stays in `src/main/agent.ts` and `src/main/parallel-agents.ts`; Core must not import Electron or the desktop main/renderer layers. `tests/core-boundary.test.ts` guards this boundary and the public kernel/engine exports.
+
+Older settings may omit custom Agent profiles. Loading defaults that field to an empty list; malformed profile lists are repaired, and bindings to removed model targets are cleared while preserving the profile. Repairs are persisted during migration, including model-free settings. The compatibility contract is covered by `tests/agent-profile-config.test.ts`, including the pre-layer single-model format.
 
 ## Verification
 
