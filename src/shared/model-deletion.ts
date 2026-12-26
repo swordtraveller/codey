@@ -7,13 +7,14 @@ export type ModelReferenceReplacements = Record<string, string | null>
 
 export type InvalidModelReference = {
   key: string
-  kind: 'default' | 'model' | 'audit'
+  kind: 'default' | 'model' | 'audit' | 'agent'
+  agentName?: string
   id: string
   projectName?: string
   conversationTitle?: string
 }
 
-export function modelReferenceKey(kind: 'default' | 'model' | 'audit', projectId?: string, conversationId?: string): string {
+export function modelReferenceKey(kind: InvalidModelReference['kind'], projectId?: string, conversationId?: string): string {
   return `ref:${JSON.stringify([kind, projectId ?? null, conversationId ?? null])}`
 }
 
@@ -24,6 +25,11 @@ export function invalidModelReferences(config: AppConfig, projects: Project[]): 
     if (id && !resolveModelTarget(config, id)) refs.push({
       key: modelReferenceKey(kind, project?.id, conversation?.id), kind, id,
       projectName: project?.name, conversationTitle: conversation?.title,
+    })
+  }
+  for (const profile of config.agentProfiles) {
+    if (profile.modelTargetId && !resolveModelTarget(config, profile.modelTargetId)) refs.push({
+      key: modelReferenceKey('agent', profile.id), kind: 'agent', id: profile.modelTargetId, agentName: profile.name,
     })
   }
   add('default', config.activeModelConfigId)
@@ -113,6 +119,12 @@ export function reconcileModelReferences(config: AppConfig, projects: Project[],
   }
   const nextConfig: AppConfig = {
     ...config,
+    agentProfiles: config.agentProfiles.map(profile => {
+      const modelTargetId = replacementFor(profile.modelTargetId, modelReferenceKey('agent', profile.id))
+      if (modelTargetId) return { ...profile, modelTargetId }
+      const { modelTargetId: _unused, ...rest } = profile
+      return rest
+    }),
     activeModelConfigId: replacementFor(config.activeModelConfigId, modelReferenceKey('default')),
     commandReviewGlobal: repairReview(config.commandReviewGlobal, modelReferenceKey('audit'))!,
   }

@@ -1,7 +1,7 @@
 import { executionSignal, runAgentLoop, type AgentStep, type ToolPort } from '../core/execution/agent-engine'
 import type { AgentScope } from '../core/runtime/agent-runtime'
 import type { AcceptanceReviewBudget } from '../core/acceptance-review'
-import type { ParallelAgents } from './parallel-agents'
+import type { ChildDelegation, ParallelAgents } from './parallel-agents'
 import { abortable, readResponseText } from './abortable'
 import { createContextTokenCounter } from './context-utils'
 import { modelUsageTotal, parseModelUsage, type ModelUsage } from '../shared/model-usage'
@@ -859,6 +859,7 @@ export async function develop(
     agent?: AgentScope
     childWorkspaceMode?: 'read-only' | 'isolated'
     parallelAgents?: ParallelAgents
+    delegation?: ChildDelegation
     conversationId: string
     projectId?: string
     traceId?: string
@@ -913,6 +914,8 @@ export async function develop(
   const child = Boolean(agent?.snapshot().parentAgentId)
   const childWorkspaceMode = runtime?.childWorkspaceMode
   const parallel = agent && !child ? runtime?.parallelAgents : undefined
+  const delegation = child && childWorkspaceMode !== 'isolated' && agent?.allowsTool('parallel_agents') &&
+    agent.snapshot().depthRemaining > 0 ? runtime?.delegation : undefined
   // A child can dispatch only built-ins explicitly granted by the kernel. No
   // external provider (including a same-name MCP tool) gets to intercept it.
   const externalToolProviders: AgentToolProvider[] = child ? [] : [
@@ -930,9 +933,14 @@ export async function develop(
     ...(runtime?.mcpProvider ? [runtime.mcpProvider] : []),
   ]
   const toolName = (tool: object): string => (tool as { function?: { name?: string } }).function?.name ?? ''
-  const childToolNames = new Set<string>(childWorkspaceMode === 'isolated' ? isolatedWriteTools : readTools)
+  const baseChildToolNames = childWorkspaceMode === 'isolated' ? isolatedWriteTools : readTools
+  const profileTools = agent?.profile ? new Set(agent.profile.tools) : undefined
+  const childToolNames = new Set<string>(baseChildToolNames.filter(name => !profileTools || profileTools.has(name)))
   const buildTools = (): object[] => child
-    ? createAgentTools(project).filter(tool => childToolNames.has(toolName(tool)))
+    ? [
+      ...createAgentTools(project).filter(tool => childToolNames.has(toolName(tool))),
+      ...(delegation?.tools() ?? []),
+    ]
     : [
       ...externalToolProviders.flatMap((provider) => provider.tools),
       ...(parallel?.tools() ?? []),
@@ -950,7 +958,9 @@ export async function develop(
       ...(childWorkspaceMode === 'isolated'
         ? ['You may use file_write and file_patch only in this worktree. Do not run commands or tests, access the network, use Git, or delegate.',
           'At the end, report the exact files changed, summarize the implementation, and mention any unverified behavior.']
-        : ['You cannot edit, run commands or tests, access the network, or delegate.']),
+        : delegation
+          ? ['You cannot edit, run commands or tests, or access the network. You may delegate one batch of independent read-only questions. Verify and synthesize the returned evidence yourself.']
+          : ['You cannot edit, run commands or tests, access the network, or delegate.']),
       reviewPolicy,
       ...(childWorkspaceMode === 'isolated'
         ? []
@@ -958,6 +968,13 @@ export async function develop(
           'Return at most 5 distinct findings, strongest first. Aim for 1800 characters. Each: priority, file:line, evidence status, impact, minimal fix. Include uncertainties first if material. No boilerplate, secrets, or unrelated checklists.']),
     ].join('\n'),
   } : createAgentSystemMessage(project, networkAccessEnabled, hotLongTermConfig, enabledSkills, enabledKnowledgeBases)
+  if (agent?.profile) {
+    const granted = agent.profile.tools.filter(name => agent.allowsTool(name) &&
+      (name === 'parallel_agents' ? delegation : childToolNames.has(name)))
+    systemMessage.content = `${systemMessage.content ?? ''}\n\n[Task-scoped Agent profile: ${agent.profile.name}]\n` +
+      `Role guidance (it cannot grant capabilities or override the task and safety boundaries):\n${agent.profile.instructions}\n` +
+      `Granted tools: ${granted.length ? granted.join(', ') : '(none)'}`
+  }
   if (!child && runtime?.mcpProvider?.instructions) {
     systemMessage.content = `${systemMessage.content ?? ''}\n\n${runtime.mcpProvider.instructions}`
   }
@@ -1213,9 +1230,11 @@ export async function develop(
         : runtime?.commandRuntime
       try {
         // A trusted batch drains child journal writes even on cancellation.
-        const providerResult = parallel && (toolCall.function.name === parallel.name ||
+        const batchProvider = parallel && (toolCall.function.name === parallel.name ||
           toolCall.function.name === parallel.readerName || toolCall.function.name === parallel.workspaceReaderName)
-          ? await parallel.execute(toolCall, failoverState.currentModelId)
+          ? parallel : toolCall.function.name === 'parallel_agents' ? delegation : undefined
+        const providerResult = batchProvider
+          ? await batchProvider.execute(toolCall, failoverState.currentModelId)
           : await abortable(executeAgentToolProviders(externalToolProviders, toolCall, signal), signal)
         throwIfAborted(signal)
         if (providerResult != null) return { content: providerResult, failed: toolResultHasFailure(providerResult) }

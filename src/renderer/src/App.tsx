@@ -1,3 +1,4 @@
+import { isValidAgentProfiles } from '../../shared/agent-profile'
 import { modelReadinessIssue } from '../../shared/model-readiness'
 import type { MessageNavigationTarget } from '../../shared/message-navigation'
 import { turnOutcome } from '../../shared/conversation-turn'
@@ -1410,8 +1411,9 @@ export function App(): React.JSX.Element {
   const invalidAppContextConfig = !isValidContextConfig(configDraft.contextManagement)
   const invalidGlobalCommandReview = !validateCommandReviewConfig(configDraft.commandReviewGlobal)
   const invalidGlobalAgentLimits = !isValidAgentLimits(configDraft.agentLimitsGlobal)
+  const invalidAgentProfiles = !isValidAgentProfiles(configDraft.agentProfiles) || configDraft.agentProfiles.some(profile => profile.modelTargetId && !resolveModelTarget(configDraft, profile.modelTargetId))
   const invalidGlobalCommandExecution = !isValidCommandExecutionDraft(configDraft.commandExecutionGlobal)
-  const settingsSaveDisabled = invalidModelConfig || invalidAppContextConfig || invalidGlobalCommandReview || invalidGlobalAgentLimits || invalidGlobalCommandExecution || interactionLocked
+  const settingsSaveDisabled = invalidAgentProfiles || invalidModelConfig || invalidAppContextConfig || invalidGlobalCommandReview || invalidGlobalAgentLimits || invalidGlobalCommandExecution || interactionLocked
     || modelSettingsPanelProps.definitions.capabilitiesBusy || modelSettingsPanelProps.models.comboBusy
 
   return (
@@ -1968,6 +1970,10 @@ export function App(): React.JSX.Element {
                   interactionLocked={interactionLocked}
                   sortedModelGroups={sortedConfigDraftModelGroups}
                   sortedModels={sortedConfigDraftModels}
+                  modelTargets={[
+                    ...sortedConfigDraftModelGroups.map(group => ({ id: group.id, label: t('modelGroupOption', { name: group.name || t('unnamedModelGroup') }) })),
+                    ...sortedConfigDraftModels.map(model => ({ id: model.id, label: model.name || t('unnamedModel') })),
+                  ]}
                   flatModelConfigs={flatDraftModelConfigs}
                   onOpenSyntaxHelp={openCommandRulesHelp}
                   shellDetection={shellDetection}

@@ -23,6 +23,7 @@ export type SettingsChange = {
 }
 
 const modelSections = {
+  agentProfiles: 'agentProfiles',
   providers: 'providersSection',
   modelDefinitions: 'definitionsSection',
   models: 'modelsSection',

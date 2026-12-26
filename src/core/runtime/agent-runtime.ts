@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto'
 import { performance } from 'node:perf_hooks'
 import type { AgentState } from '../../shared/agent-state'
+import { isValidAgentProfile, snapshotAgentProfile, type AgentProfile } from '../../shared/agent-profile'
 
+export type { AgentProfile } from '../../shared/agent-profile'
 export type { AgentState } from '../../shared/agent-state'
 
 /** Non-refundable admission counters. The entire tree shares one ledger. */
@@ -17,6 +19,7 @@ export type AgentSnapshot = Readonly<{
   runId: string
   agentId: string
   parentAgentId?: string
+  profileId?: string
   depthRemaining: number
   state: AgentState
 }>
@@ -33,6 +36,7 @@ export type TokenReservation = Readonly<{
 export type AgentScope = Readonly<{
   agentId: string
   signal: AbortSignal
+  profile?: AgentProfile
   snapshot(): AgentSnapshot
   allowsTool(name: string): boolean
   /** Admit a logical turn step and return its pre-charge balance (1 means text-only wrap-up). */
@@ -167,13 +171,16 @@ export function createAgentRuntime(options: AgentRuntimeOptions) {
     }
   }
 
-  function register(parent: Entry | undefined, depthRemaining: number, deadline: number, tools: Set<string> | 'registered'): Entry {
+  function register(parent: Entry | undefined, depthRemaining: number, deadline: number,
+    tools: Set<string> | 'registered', profile?: AgentProfile): Entry {
     const agentId = randomUUID()
     const controller = new AbortController()
+    const safeProfile = profile ? snapshotAgentProfile(profile) : undefined
     const allowsTool = (name: string): boolean => tools === 'registered' || tools.has(name)
     const scope: AgentScope = Object.freeze({
-      agentId, signal: controller.signal, allowsTool,
-      snapshot: () => ({ taskId, runId, agentId, parentAgentId: parent?.scope.agentId, depthRemaining, state: entry.state }),
+      agentId, signal: controller.signal, profile: safeProfile, allowsTool,
+      snapshot: () => ({ taskId, runId, agentId, parentAgentId: parent?.scope.agentId,
+        ...(safeProfile ? { profileId: safeProfile.id } : {}), depthRemaining, state: entry.state }),
       beginRequest: () => charge(entry, 'requests'),
       reserveTokens: (input: number, output: number, audit?: boolean) => reserveTokens(entry, input, output, audit),
       chargeAttempt: () => { charge(entry, 'attempts') },
@@ -202,17 +209,23 @@ export function createAgentRuntime(options: AgentRuntimeOptions) {
     tokensRemaining: () => tokenLimit ? Math.max(0, balance) : undefined,
     remaining: (): AgentBudget => ({ ...remaining }),
     snapshots: (): AgentSnapshot[] => Array.from(registry.values(), entry => entry.scope.snapshot()),
-    spawn(parentId: string, request: { tools: readonly string[]; timeoutMs?: number }): AgentScope {
+    spawn(parentId: string, request: { tools: readonly string[]; timeoutMs?: number; profile?: AgentProfile }): AgentScope {
       const parent = lookup(parentId)
       check(parent)
       const { depthRemaining } = parent.scope.snapshot()
       if (!depthRemaining) throw new Error('Agent delegation depth exhausted')
       if (!remaining.children) throw new Error('Agent creation budget exhausted')
+      const profile = request.profile
+      if (profile !== undefined && !isValidAgentProfile(profile)) {
+        throw new Error('Invalid agent profile')
+      }
       const deadline = request.timeoutMs === undefined ? parent.deadline
         : Math.min(parent.deadline, performance.now() + duration(request.timeoutMs))
-      const tools = new Set(request.tools.filter(name => delegable.has(name) && parent.scope.allowsTool(name)))
+      const profileTools = profile ? new Set(profile.tools) : undefined
+      const tools = new Set(request.tools.filter(name => delegable.has(name) && parent.scope.allowsTool(name) &&
+        (!profileTools || profileTools.has(name))))
       remaining.children--
-      return register(parent, depthRemaining - 1, deadline, tools).scope
+      return register(parent, depthRemaining - 1, deadline, tools, profile).scope
     },
     cancel(id: string): void { terminate(lookup(id), 'cancelled') },
     finish(id: string, state: 'completed' | 'failed'): void {

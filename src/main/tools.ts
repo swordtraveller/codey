@@ -38,8 +38,7 @@ import {
   stopFrontendServer,
 } from './frontend-runtime'
 
-export const readTools = ['directory_list', 'project_tree', 'project_search_text', 'file_read'] as const
-export const isolatedWriteTools = [...readTools, 'file_write', 'file_patch'] as const
+export { readTools, isolatedWriteTools } from '../shared/agent-profile'
 
 export type ToolCall = {
   id: string

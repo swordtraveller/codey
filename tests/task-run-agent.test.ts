@@ -380,6 +380,8 @@ describe('Agent kernel admissions through the execution loop', () => {
   it('preserves logical round limits but charges compatibility, retry and audit attempts separately', async () => {
     const budget = runBudget(limits, model, model)
     expect(budget).toEqual({ requests: 3, attempts: 27, toolCalls: 6, children: 0 })
+    const selectable = { ...model, retriesPerModel: 4, chain: [...model.chain, { ...model.chain[0]!, modelId: 'backup' }] }
+    expect(runBudget(limits, model, model, [selectable])).toEqual({ requests: 3, attempts: 54, toolCalls: 6, children: 0 })
     const kernel = start(budget)
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(new Response('stream_options unsupported', { status: 400 }))

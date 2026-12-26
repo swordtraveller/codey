@@ -74,6 +74,7 @@ function layers(overrides: Partial<Pick<AppConfig, 'providers' | 'modelDefinitio
     sidebarSort: structuredClone(defaultAppConfig.sidebarSort),
     performanceTracingEnabled: false,
     commandReviewGlobal: { ...defaultCommandReviewConfig, contentRules: [] },
+    agentProfiles: [],
     agentLimitsGlobal: { ...defaultAgentLimitsConfig },
     commandExecutionGlobal: { ...defaultCommandExecutionConfig },
     defaultSkillIds: [],

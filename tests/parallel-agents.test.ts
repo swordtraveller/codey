@@ -8,11 +8,12 @@ import { turnDiagnostics } from '../src/shared/turn-diagnostics'
 import { runAgentTool } from '../src/main/tools'
 import { develop } from '../src/main/agent'
 import { createProjectAgentRuntime, parallelAgentTools } from '../src/main/parallel-agents'
+import type { SavedAgentProfile } from '../src/shared/agent-profile'
 import type { AcceptanceEvaluator, AcceptanceReviewBudget } from '../src/core/acceptance-review'
 import { TaskRunJournal } from '../src/main/task-run-journal'
 import { turnTokenUsage } from '../src/shared/conversation-turn'
 import type { TaskRunEvent } from '../src/shared/task-run'
-import { defaultContextManagementConfig, defaultModelConfig, type Project } from '../src/shared/types'
+import { defaultContextManagementConfig, defaultModelConfig, type Project, type RuntimeModelConfig } from '../src/shared/types'
 import { initializeGitRepository, runGit } from './helpers'
 
 vi.setConfig({ testTimeout: 30_000 })
@@ -34,6 +35,11 @@ const call = (name: string, args: unknown, index = 0) => ({
   index, id: `call-${index}`, type: 'function' as const, function: { name, arguments: JSON.stringify(args) },
 })
 const batch = (...tasks: string[]) => call('parallel_agents', { tasks })
+const coordinator = {
+  id: 'coordinator', name: 'Coordinator', instructions: 'Combine source-backed evidence.',
+  tools: ['file_read', 'parallel_agents'],
+}
+const delegate = call('parallel_agents', { tasks: ['investigate'], agent_profile: coordinator })
 function reply(delta: object): Response {
   const body = { choices: [{ delta }], usage: { prompt_tokens: 8, completion_tokens: 2, total_tokens: 10 } }
   return new Response(`data: ${JSON.stringify(body)}\n\ndata: [DONE]\n\n`, { headers: { 'content-type': 'text/event-stream' } })
@@ -66,7 +72,8 @@ const passAcceptance = ({ taskId }: { taskId: string }, budget?: AcceptanceRevie
   }
 }
 
-function setup(modelRequestsPerRound = 25, tokensPerRound?: number, acceptanceEvaluator: AcceptanceEvaluator<unknown> | null = passAcceptance) {
+function setup(modelRequestsPerRound = 25, tokensPerRound?: number, acceptanceEvaluator: AcceptanceEvaluator<unknown> | null = passAcceptance,
+  agentProfiles: SavedAgentProfile[] = [], profileModels: ReadonlyMap<string, RuntimeModelConfig> = new Map()) {
   const project: Project = {
     id: 'project', name: 'Project', archived: false, defaultModelConfigId: null,
     contextConfigOverride: null, commandExecutionDefault: null, agentLimitsDefault: null,
@@ -78,7 +85,7 @@ function setup(modelRequestsPerRound = 25, tokensPerRound?: number, acceptanceEv
   const controller = new AbortController()
   const { kernel, parallelAgents } = createProjectAgentRuntime({
     project, conversationId: 'conversation', taskId: 'task', runId, model, limits, contextConfig,
-    acceptanceEvaluator: acceptanceEvaluator ?? undefined, signal: controller.signal, onEvent: async payload => { await journal.append('run', payload) },
+    acceptanceEvaluator: acceptanceEvaluator ?? undefined, agentProfiles, profileModels, signal: controller.signal, onEvent: async payload => { await journal.append('run', payload) },
   })
   const execute = vi.fn(async () => undefined)
   const run = (onProgress?: Parameters<typeof develop>[5], onCheckpoint?: NonNullable<Parameters<typeof develop>[7]>['onCheckpoint']) => develop(project, model, contextConfig, limits,
@@ -307,6 +314,14 @@ describe('Parallel agents', () => {
     }
   })
 
+  it('advertises delegation only when a reviewed leaf and a parent revision both fit', () => {
+    const grants = (requests: number, children: number) =>
+      parallelAgentTools(requests, children)[0].function.parameters.properties.agent_profile.properties.tools.items.enum
+    expect(grants(9, 6)).not.toContain('parallel_agents')
+    expect(grants(10, 2)).not.toContain('parallel_agents')
+    expect(grants(10, 3)).toContain('parallel_agents')
+  })
+
   it('reserves a parent tool request for applying an isolated result before the final response', async () => {
     const { kernel, parallelAgents } = setup(7)
     await expect(parallelAgents.execute(call('parallel_agents', { tasks: ['Edit'], workspace_mode: 'isolated' }))).rejects.toThrow('Only 0 child agents')
@@ -485,6 +500,10 @@ describe('Parallel agents', () => {
       await expect(parallelAgents.execute(invalid)).rejects.toThrow('Expected only tasks')
     }
     expect(kernel.snapshots()).toHaveLength(1)
+    await expect(parallelAgents.execute(call('parallel_agents', {
+      tasks: ['read-only task'],
+      agent_profile: { id: 'unsafe', name: 'Unsafe', instructions: 'Try to run commands.', tools: ['command_run'] },
+    }))).rejects.toThrow('agent_profile must have')
     const first = parallelAgents.execute(batch('a', 'b', 'c'))
     await expect(parallelAgents.execute(batch('extra'))).rejects.toThrow('Only 0')
     await first
@@ -566,6 +585,156 @@ describe('Parallel agents', () => {
     expect(artifacts).toHaveLength(2)
     expect(result.results[0].artifactId).toBe(artifacts.at(-1)?.artifactId)
     kernel.finish(kernel.root.agentId, 'completed')
+  })
+
+  it('applies bounded specialist instructions and a narrowed tool grant to every child', async () => {
+    const { kernel, parallelAgents } = setup()
+    const bodies: RequestBody[] = []
+    vi.stubGlobal('fetch', vi.fn(async (_url, init) => {
+      bodies.push(JSON.parse(init.body))
+      return reply({ content: 'Source-backed specialist report.' })
+    }))
+
+    const output = JSON.parse(await parallelAgents.execute(call('parallel_agents', {
+      tasks: ['Inspect the parser', 'Inspect the tests'],
+      agent_profile: {
+        id: 'source-review', name: 'Source reviewer', instructions: 'Use only evidence found in source files.',
+        tools: ['file_read'],
+      },
+    })))
+
+    expect(output.success).toBe(true)
+    expect(bodies).toHaveLength(2)
+    for (const body of bodies) {
+      expect(body.messages.find(message => message.role === 'system')?.content).toContain('Source reviewer')
+      expect(body.messages.find(message => message.role === 'system')?.content).toContain('Use only evidence found in source files.')
+      expect(toolNames(body)).toEqual(['file_read'])
+    }
+    kernel.finish(kernel.root.agentId, 'completed')
+  })
+
+  it('routes a saved role through its bound model while retaining the shared request budget', async () => {
+    const boundModel = { ...model, id: 'special-model', modelName: 'special-model', chain: [{ ...model.chain[0]!, modelId: 'special-model', modelName: 'special-model' }] }
+    const profile: SavedAgentProfile = { id: 'specialist', name: 'Specialist', instructions: 'Inspect source evidence.', tools: ['file_read'], mode: 'read-only', modelTargetId: 'special-target' }
+    const { kernel, parallelAgents } = setup(7, undefined, passAcceptance, [profile], new Map([['special-target', boundModel]]))
+    const requests: Array<{ url: string; model: string }> = []
+    vi.stubGlobal('fetch', vi.fn(async (url, init) => { requests.push({ url: String(url), model: JSON.parse(init.body).model }); return reply({ content: 'Bound-model report.' }) }))
+    const output = JSON.parse(await parallelAgents.execute(call('parallel_agents', { tasks: ['inspect'], agent_profile_id: profile.id })))
+    expect(output.success).toBe(true)
+    expect(requests).toHaveLength(1)
+    expect(requests.every(request => request.model === 'special-model')).toBe(true)
+    expect(kernel.remaining()).toMatchObject({ requests: 5 })
+    kernel.finish(kernel.root.agentId, 'completed')
+  })
+
+  it('delegates one read-only level and keeps the root card and journal ancestry intact across reused call IDs', async () => {
+    const { kernel, run, runId } = setup(25, 500_000)
+    const bodies: RequestBody[] = []
+    vi.stubGlobal('fetch', vi.fn(async (_url, init) => {
+      const body: RequestBody = JSON.parse(init.body)
+      bodies.push(body)
+      const task = body.messages.find(m => m.role === 'user')!.content
+      const tool = body.messages.some(m => m.role === 'tool')
+      if (task === 'parent-only') return tool ? reply({ content: 'combined' }) : reply({ tool_calls: [delegate] })
+      if (task === 'investigate') return tool ? reply({ content: 'verified summary' }) : reply({ tool_calls: [batch('leaf')] })
+      return tool ? reply({ content: 'leaf evidence' }) : reply({ tool_calls: [batch('too deep')] })
+    }))
+    const result = await run()
+    expect(result.error).toBeUndefined()
+    expect(bodies).toHaveLength(6)
+    expect(toolNames(bodies[1])).toEqual(['file_read', 'parallel_agents'])
+    expect(toolNames(bodies[2])).toEqual(['file_read'])
+    expect(toolNames(bodies[4])).toEqual(['file_read'])
+    expect(bodies[4].messages.find(m => m.role === 'tool')?.content).toContain('leaf evidence')
+    expect(bodies[5].messages.find(m => m.role === 'tool')?.content).toContain('verified summary')
+    const snapshots = kernel.snapshots()
+    expect(snapshots.map(agent => agent.depthRemaining)).toEqual([2, 1, 0])
+    expect(snapshots[2].parentAgentId).toBe(snapshots[1].agentId)
+    expect(kernel.remaining()).toMatchObject({ requests: 17, children: 4 })
+    expect(kernel.tokensRemaining()).toBe(500_000 - 6 * 10 - 2 * 16)
+    expect(parallelAgentsProgress.get(runId, 'call-0')).toMatchObject({ finished: true,
+      agents: [{ task: 'investigate', agentId: snapshots[1].agentId, state: 'completed', report: 'verified summary' }] })
+    const starts = journal.all().filter(e => e.type === 'subagent').filter(e => e.state === 'running')
+    expect(starts.map(e => e.parentAgentId)).toEqual([kernel.root.agentId, snapshots[1].agentId])
+    expect(starts[1].taskId).not.toBe(starts[0].taskId)
+    expect(journal.all().filter(e => e.type === 'task' && e.taskId === starts[1].taskId))
+      .toContainEqual(expect.objectContaining({ parentTaskId: starts[0].taskId, state: 'completed' }))
+    kernel.finish(kernel.root.agentId, 'completed')
+  })
+
+  it('infers saved profile workspace mode, but rejects an explicit mode mismatch', async () => {
+    const profile: SavedAgentProfile = { id: 'isolated-profile', name: 'Isolated', instructions: 'Edit only task files.', tools: ['file_read'], mode: 'isolated' }
+    const { kernel, parallelAgents } = setup(8, undefined, passAcceptance, [profile])
+    await commitBaseline()
+    vi.stubGlobal('fetch', vi.fn(async () => reply({ content: 'Done.' })))
+    const output = JSON.parse(await parallelAgents.execute(call('parallel_agents', { tasks: ['inspect'], agent_profile_id: profile.id })))
+    expect(output.workspace_mode).toBe('isolated')
+    expect(output.agent_profile_name).toBe('Isolated')
+    await parallelAgents.cleanup([], [])
+    await expect(parallelAgents.execute(call('parallel_agents', { tasks: ['inspect'], agent_profile_id: profile.id, workspace_mode: 'read-only' })))
+      .rejects.toThrow('mode does not match')
+    kernel.finish(kernel.root.agentId, 'completed')
+  })
+
+  it('refuses delegation before spawning when the branch is unaffordable or writable', async () => {
+    const { kernel, parallelAgents } = setup(9)
+    const before = kernel.remaining()
+    await expect(parallelAgents.execute(delegate)).rejects.toThrow('Insufficient request or agent budget')
+    await expect(parallelAgents.execute(call('parallel_agents', {
+      tasks: ['edit'], workspace_mode: 'isolated', agent_profile: coordinator,
+    }))).rejects.toThrow('agent_profile')
+    expect(kernel.remaining()).toEqual(before)
+    expect(kernel.snapshots()).toHaveLength(1)
+    kernel.finish(kernel.root.agentId, 'completed')
+  })
+
+  it('bounds leaf count and prevents escalation, duplicate delegation and renewed grants on revision', async () => {
+    let reviews = 0
+    const { kernel, parallelAgents } = setup(10, undefined, (input, budget) => {
+      const review = passAcceptance(input, budget)
+      return ++reviews === 2 ? { ...review, decision: 'revise', feedback: 'Clarify the evidence.' } : review
+    })
+    const bodies: RequestBody[] = []
+    vi.stubGlobal('fetch', vi.fn(async (_url, init) => {
+      bodies.push(JSON.parse(init.body))
+      if (bodies.length === 1) return reply({ tool_calls: [
+        call('parallel_agents', { tasks: ['write'], workspace_mode: 'isolated' }),
+        call('parallel_agents', { tasks: ['one', 'two'] }, 1),
+        call('parallel_agents', { tasks: ['leaf'] }, 2),
+        call('parallel_agents', { tasks: ['duplicate'] }, 3),
+      ] })
+      return reply({ content: 'Report ' + bodies.length })
+    }))
+    const output = JSON.parse(await parallelAgents.execute(delegate))
+    expect(output.success).toBe(true)
+    expect(output.results[0].report).toBe('Report 4')
+    expect(bodies[1].messages.find(m => m.role === 'user')?.content).toBe('leaf')
+    const results = bodies[2].messages.filter(m => m.role === 'tool').map(m => m.content)
+    expect(results[0]).toContain('only tasks')
+    expect(results[1]).toContain('Only 1 child')
+    expect(results[2]).toContain('Report 2')
+    expect(results[3]).toContain('already used')
+    expect(toolNames(bodies[3])).toEqual(['file_read'])
+    expect(kernel.snapshots().map(agent => agent.depthRemaining)).toEqual([2, 1, 0, 1])
+    expect(kernel.remaining()).toMatchObject({ requests: 3, children: 3 })
+    kernel.finish(kernel.root.agentId, 'completed')
+  })
+
+  it('drains both delegation levels before the cancelled root tool ends', async () => {
+    const { kernel, controller, run } = setup()
+    const fetchMock = vi.fn().mockResolvedValueOnce(reply({ tool_calls: [delegate] }))
+      .mockResolvedValueOnce(reply({ tool_calls: [batch('leaf')] }))
+      .mockImplementation(() => new Promise<Response>(() => {}))
+    vi.stubGlobal('fetch', fetchMock)
+    const pending = run()
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3), { timeout: 15_000 })
+    controller.abort()
+    expect((await pending).stopped).toBe(true)
+    const agents = kernel.snapshots()
+    expect(agents.map(s => s.state)).toEqual(['cancelled', 'parent_terminated', 'parent_terminated'])
+    expect(journal.all().filter(e => e.type === 'subagent').filter(e => e.state === 'parent_terminated')
+      .map(e => e.agentId)).toEqual([agents[2].agentId, agents[1].agentId])
+    expect(journal.all().at(-1)).toMatchObject({ type: 'tool-call', phase: 'finished', cancelled: true, agentId: kernel.root.agentId })
   })
 
   it('preserves reports when acceptance evaluation fails and surfaces human review', async () => {

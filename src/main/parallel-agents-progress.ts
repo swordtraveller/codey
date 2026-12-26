@@ -14,9 +14,12 @@ export class ParallelAgentsProgressStore {
       // Streaming providers can revise arguments before execution. Keep open viewers
       // attached to the same object, with a new revision for the revised task list.
       if (existing.agents.every(agent => agent.state === 'pending') &&
-          (existing.workspaceMode !== snapshot.workspaceMode ||
+          (existing.workspaceMode !== snapshot.workspaceMode || existing.agentProfileId !== snapshot.agentProfileId ||
+            existing.agentProfileName !== snapshot.agentProfileName ||
             JSON.stringify(existing.agents.map(agent => agent.task)) !== JSON.stringify(snapshot.agents.map(agent => agent.task)))) {
         existing.workspaceMode = snapshot.workspaceMode
+        existing.agentProfileId = snapshot.agentProfileId
+        existing.agentProfileName = snapshot.agentProfileName
         existing.agents = snapshot.agents
         existing.revision++
       }

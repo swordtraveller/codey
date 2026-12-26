@@ -1,3 +1,5 @@
+import { isValidAgentProfiles } from '../shared/agent-profile'
+import { resolveModelTarget } from '../shared/model-targets'
 import { normalizeSidebarSort } from '../shared/list-sorting'
 import { randomUUID } from 'node:crypto'
 import { app, safeStorage } from 'electron'
@@ -57,6 +59,7 @@ type StoredAppConfig = {
   sidebarSort?: unknown
   performanceTracingEnabled?: boolean
   commandReview?: Partial<CommandReviewConfig>
+  agentProfiles?: unknown
   agentLimits?: Partial<AgentLimitsConfig>
   commandExecutionGlobal?: Partial<CommandExecutionConfig> | null
   defaultSkillIds?: string[]
@@ -387,6 +390,7 @@ function readCommandExecutionGlobal(stored: StoredAppConfig): CommandExecutionCo
 export async function readConfig(): Promise<AppConfig> {
   try {
     const stored = JSON.parse(await readFile(getConfigPath(), 'utf8')) as StoredAppConfig & LegacyStoredConfig
+    const agentProfiles = isValidAgentProfiles(stored.agentProfiles) ? stored.agentProfiles : []
     const notificationSettings = normalizeNotificationSettings(stored.notificationSettings)
     const language = isAppLanguage(stored.language) ? stored.language : defaultAppConfig.language
     const keepAwakeEnabled = stored.keepAwakeEnabled === true
@@ -426,6 +430,7 @@ export async function readConfig(): Promise<AppConfig> {
         networkAccessEnabled,
         notificationSettings,
         commandReviewGlobal,
+        agentProfiles,
         agentLimitsGlobal,
         commandExecutionGlobal,
         defaultSkillIds: normalizeSkillIds(stored.defaultSkillIds),
@@ -472,6 +477,7 @@ export async function readConfig(): Promise<AppConfig> {
         commandReviewGlobal: stored.commandReview === undefined
           ? { ...defaultAppConfig.commandReviewGlobal }
           : normalizeCommandReviewConfig(stored.commandReview),
+        agentProfiles,
         agentLimitsGlobal: readAgentLimitsGlobal(stored),
         commandExecutionGlobal: readCommandExecutionGlobal(stored),
         defaultSkillIds: normalizeSkillIds(stored.defaultSkillIds),
@@ -500,6 +506,7 @@ export async function readConfig(): Promise<AppConfig> {
       commandReviewGlobal: stored.commandReview === undefined
         ? { ...defaultAppConfig.commandReviewGlobal }
         : normalizeCommandReviewConfig(stored.commandReview),
+      agentProfiles,
       agentLimitsGlobal: readAgentLimitsGlobal(stored),
       commandExecutionGlobal: readCommandExecutionGlobal(stored),
       defaultSkillIds: normalizeSkillIds(stored.defaultSkillIds),
@@ -523,6 +530,11 @@ export function normalizeConfig(config: AppConfig): AppConfig {
   const modelGroups = config.modelGroups.map(normalizeModelGroup)
   const contextManagement = normalizeContextManagementConfig(config.contextManagement)
   const commandReviewGlobal = normalizeCommandReviewConfig(config.commandReviewGlobal)
+  const agentProfiles = config.agentProfiles === undefined ? [] : config.agentProfiles
+  if (!isValidAgentProfiles(agentProfiles) || agentProfiles.some(profile => profile.modelTargetId &&
+    !resolveModelTarget({ providers, modelDefinitions, models, modelGroups }, profile.modelTargetId))) {
+    throw new Error('Invalid agent profiles or model binding')
+  }
   const agentLimitsGlobal = normalizeAgentLimitsConfig(config.agentLimitsGlobal)
   const commandExecutionGlobal = { ...normalizeCommandExecutionConfig(config.commandExecutionGlobal), review: null }
   const mcpServers = normalizeMcpServers(config.mcpServers)
@@ -567,6 +579,7 @@ export function normalizeConfig(config: AppConfig): AppConfig {
     sidebarSort: normalizeSidebarSort(config.sidebarSort),
     performanceTracingEnabled: config.developerMode === true && config.performanceTracingEnabled === true,
     commandReviewGlobal,
+    agentProfiles,
     agentLimitsGlobal,
     commandExecutionGlobal,
     defaultSkillIds: normalizeSkillIds(config.defaultSkillIds),

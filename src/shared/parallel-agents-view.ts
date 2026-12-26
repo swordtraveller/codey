@@ -1,3 +1,4 @@
+import { isValidAgentProfile } from './agent-profile'
 import { agentStates, type AgentState } from './agent-state'
 import type { TaskRunAcceptanceReview } from './task-run'
 
@@ -29,6 +30,8 @@ export type ParallelAgentsViewData = {
   revision: number
   finished: boolean
   workspaceMode?: 'read-only' | 'isolated'
+  agentProfileId?: string
+  agentProfileName?: string
 }
 
 const workspaceStatuses: readonly ParallelAgentWorkspaceStatus[] = ['active', 'applied', 'discarded', 'unavailable']
@@ -65,18 +68,25 @@ export function parseParallelAgentsView(input: ParallelAgentsViewInput): Paralle
     if (!input || typeof input.id !== 'string' || !input.id || typeof input.parameters !== 'string' || (input.resultError && input.result === undefined)) return null
     const args = JSON.parse(input.parameters)
     const tasks = args?.tasks
-    const workspaceMode = args?.workspace_mode ?? 'read-only'
-    if (!args || Object.keys(args).some((key) => !['tasks', 'workspace_mode'].includes(key)) ||
+    let workspaceMode = args?.workspace_mode === undefined ? 'read-only' : args.workspace_mode
+    if (!args || Object.keys(args).some((key) => !['tasks', 'workspace_mode', 'agent_profile', 'agent_profile_id'].includes(key)) ||
+        (args.agent_profile !== undefined && !isValidAgentProfile(args.agent_profile)) ||
+        (args.agent_profile_id !== undefined && (typeof args.agent_profile_id !== 'string' || !args.agent_profile_id.trim() || args.agent_profile_id.length > 80)) ||
+        (args.agent_profile !== undefined && args.agent_profile_id !== undefined) ||
         (workspaceMode !== 'read-only' && workspaceMode !== 'isolated') ||
         !Array.isArray(tasks) || tasks.length < 1 || tasks.length > 3 ||
         !tasks.every((task: unknown) => typeof task === 'string' && task.trim().length > 0 && task.length <= 2000)) return null
     if (input.result === undefined) return {
       id: input.id, revision: 0, finished: false, workspaceMode,
+      ...(typeof args.agent_profile_id === 'string' ? { agentProfileId: args.agent_profile_id } : {}),
+      ...(typeof args.agent_profile?.name === 'string' ? { agentProfileName: args.agent_profile.name } : {}),
       agents: tasks.map((task: string, index: number) => ({ index, task, agentId: '', state: 'pending', truncated: false })),
     }
     if (typeof input.result !== 'string') return null
     const output = JSON.parse(input.result)
     if (typeof output?.success !== 'boolean' || !Array.isArray(output.results) || output.results.length !== tasks.length) return null
+    if (args.agent_profile_id && args.workspace_mode === undefined && output.workspace_mode === 'isolated') workspaceMode = 'isolated'
+    if (args.agent_profile_id && output.agent_profile_id !== undefined && output.agent_profile_id !== args.agent_profile_id) return null
     // A partially failed isolated batch still has changes to inspect.
     if (input.resultError && (workspaceMode !== 'isolated' || output.success)) return null
     if (output.workspace_mode !== undefined && output.workspace_mode !== workspaceMode) return null
@@ -116,6 +126,9 @@ export function parseParallelAgentsView(input: ParallelAgentsViewInput): Paralle
         } } : {}),
         ...(item.acceptanceRetrying === true ? { acceptanceRetrying: true } : {}) })
     }
-    return { id: input.id, agents: agents.sort((a, b) => a.index - b.index), revision: 1, finished: true, workspaceMode }
+    return { id: input.id, agents: agents.sort((a, b) => a.index - b.index), revision: 1, finished: true, workspaceMode,
+      ...(typeof args.agent_profile_id === 'string' ? { agentProfileId: args.agent_profile_id } : {}),
+      ...(typeof args.agent_profile?.name === 'string' ? { agentProfileName: args.agent_profile.name } : {}),
+      ...(typeof output.agent_profile_name === 'string' && output.agent_profile_name.length <= 100 ? { agentProfileName: output.agent_profile_name } : {}) }
   } catch { return null }
 }

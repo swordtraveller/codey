@@ -87,6 +87,14 @@ it('revises pending arguments without detaching viewers, then freezes tasks once
   expect(original.agents.every(agent => agent.state === 'failed')).toBe(true)
 })
 
+it('revises a pending snapshot when a saved Agent profile or inferred workspace mode changes', () => {
+  const store = new ParallelAgentsProgressStore()
+  const first = store.track('run', { ...pending(), agentProfileId: 'review', agentProfileName: 'Reviewer' })
+  const revised = { ...pending(), agentProfileId: 'implement', agentProfileName: 'Implementer', workspaceMode: 'isolated' as const }
+  expect(store.track('run', revised)).toBe(first)
+  expect(first).toMatchObject({ revision: 1, agentProfileId: 'implement', agentProfileName: 'Implementer', workspaceMode: 'isolated' })
+})
+
 it('updates only the original workspace after completion and call ID reuse', () => {
   const store = new ParallelAgentsProgressStore()
   const first = store.track('run', pending())

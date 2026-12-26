@@ -39,7 +39,7 @@ export function ParallelAgentsToolCard({ block, snapshot, runId }: {
   }
   return <div className="parallel-agents-tool-card">
     <div className="parallel-agents-card-bar">
-      <span><strong>{block.name}</strong><span className="parallel-agents-card-count">{t('parallelAgentsProgress', { completed, total: data.agents.length })}</span>{data.workspaceMode === 'isolated' && <span className="parallel-agents-workspace-mode">{t('parallelAgentsWorkspaceIsolated')}</span>}</span>
+      <span><strong>{block.name}</strong><span className="parallel-agents-card-count">{t('parallelAgentsProgress', { completed, total: data.agents.length })}</span>{data.agentProfileName && <span className="parallel-agents-workspace-mode">{t('parallelAgentsProfile', { name: data.agentProfileName })}</span>}{data.workspaceMode === 'isolated' && <span className="parallel-agents-workspace-mode">{t('parallelAgentsWorkspaceIsolated')}</span>}</span>
       <button type="button" disabled={opening} onClick={() => void open()}>{t('parallelAgentsOpen')} <span aria-hidden="true">↗</span></button>
     </div>
     {data.agents.some(agent => agent.acceptanceReview || agent.acceptanceRetrying) && <div className="parallel-agents-acceptance">

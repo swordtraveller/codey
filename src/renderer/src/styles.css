@@ -1483,6 +1483,16 @@ h1 {
   font-weight: 600;
 }
 
+.agent-profile-editor { display: grid; gap: 12px; border: 1px solid #d1d1d1; border-radius: 6px; padding: 12px; background: #fff; }
+.agent-profile-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.agent-profile-heading h3 { margin: 0; font-size: 14px; }
+.agent-profile-editor textarea { box-sizing: border-box; width: 100%; min-height: 84px; resize: vertical; font: inherit; padding: 8px; border: 1px solid #8a8886; border-radius: 4px; }
+.agent-profile-tools { display: flex; flex-wrap: wrap; gap: 8px 16px; }
+.agent-profile-editor { display: grid; gap: 12px; border: 1px solid #d1d1d1; border-radius: 6px; padding: 12px; background: #fff; }
+.agent-profile-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.agent-profile-heading h3 { margin: 0; font-size: 14px; }
+.agent-profile-editor textarea { box-sizing: border-box; width: 100%; min-height: 84px; resize: vertical; font: inherit; padding: 8px; border: 1px solid #8a8886; border-radius: 4px; }
+.agent-profile-tools { display: flex; flex-wrap: wrap; gap: 8px 16px; }
 .settings-warning {
   margin: 0;
   color: #9a6700;

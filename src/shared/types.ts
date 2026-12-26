@@ -1,3 +1,4 @@
+import type { SavedAgentProfile } from './agent-profile'
 import type { ImageAttachment } from './image-attachments'
 import type { MediaAttachment, MediaAttachmentMediaType, MediaKind } from './media-attachments'
 export type { ImageAttachment, ImageMediaType } from './image-attachments'
@@ -552,6 +553,7 @@ export type AppConfig = {
    *  here — the global review config above owns it. */
   commandExecutionGlobal: CommandExecutionConfig
   /** Global agent-limits defaults; projects and conversations may override. */
+  agentProfiles: SavedAgentProfile[]
   agentLimitsGlobal: AgentLimitsConfig
   /** Skills enabled by default for every project. Users manage this list explicitly. */
   defaultSkillIds: string[]
@@ -592,6 +594,7 @@ export const defaultAppConfig: AppConfig = {
   performanceTracingEnabled: false,
   commandReviewGlobal: { ...defaultCommandReviewConfig },
   commandExecutionGlobal: { ...defaultCommandExecutionConfig, review: null },
+  agentProfiles: [],
   agentLimitsGlobal: { ...defaultAgentLimitsConfig },
   defaultSkillIds: [],
   defaultKnowledgeBaseIds: [],

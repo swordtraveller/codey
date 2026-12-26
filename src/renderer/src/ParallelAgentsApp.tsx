@@ -38,7 +38,7 @@ export function ParallelAgentsApp(): React.JSX.Element {
   return <main className="parallel-agents-window">
     <header className="parallel-agents-header">
       <h1>{t('parallelAgentsTitle')}</h1>
-      <p>{data ? <>{t('parallelAgentsProgress', { completed, total: data.agents.length })} · {data.finished && activeWorkspaces === 0 ? t('parallelAgentsFinished') : t('parallelAgentsRefreshing', { seconds: PARALLEL_AGENTS_REFRESH_MS / 1000 })}{data.workspaceMode === 'isolated' && <span className="parallel-agents-workspace-mode">{t('parallelAgentsWorkspaceIsolated')}{activeWorkspaces > 0 ? ` · ${t('parallelAgentsWorkspaceActive', { count: activeWorkspaces })}` : ''}</span>}</> : t('parallelAgentsLoading')}</p>
+      <p>{data ? <>{t('parallelAgentsProgress', { completed, total: data.agents.length })} · {data.finished && activeWorkspaces === 0 ? t('parallelAgentsFinished') : t('parallelAgentsRefreshing', { seconds: PARALLEL_AGENTS_REFRESH_MS / 1000 })}{data.agentProfileName && <span className="parallel-agents-workspace-mode">{t('parallelAgentsProfile', { name: data.agentProfileName })}</span>}{data.workspaceMode === 'isolated' && <span className="parallel-agents-workspace-mode">{t('parallelAgentsWorkspaceIsolated')}{activeWorkspaces > 0 ? ` · ${t('parallelAgentsWorkspaceActive', { count: activeWorkspaces })}` : ''}</span>}</> : t('parallelAgentsLoading')}</p>
     </header>
     {failed && <p role="alert">{t('parallelAgentsRefreshError')}</p>}
     {data && agent && <>

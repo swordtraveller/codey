@@ -99,6 +99,7 @@ import { getFrontendServer, onFrontendServerEnded, stopAllFrontendServers } from
 import { captureDisplay, copyImageToClipboard, createImageAttachment, cropScreenshot } from './screenshot'
 import { closeAllPreviewWindows, closePreviewWindow, openPreviewWindow } from './preview-window'
 import { createModelConfigSnapshot, isValidModelTargetId, resolveConversationModel, resolveAuditModelTarget } from './model-config'
+import { resolveModelTarget as resolveConfiguredModelTarget } from '../shared/model-targets'
 import { fetchModelCapabilities } from './model-capabilities'
 import { listProviderModels, testModelConnectivity, testProviderConnectivity } from './model-connectivity'
 import { buildAuditPromptTemplate } from './command-executor'
@@ -857,6 +858,11 @@ async function developProject(
     ? resolveAuditModelTarget(appConfig, reviewers.auditModelConfigId) : undefined
   const { kernel, parallelAgents } = createProjectAgentRuntime({
     taskId, runId, signal, project, conversationId, model: modelConfig, auditModel,
+    agentProfiles: appConfig.agentProfiles,
+    profileModels: new Map(appConfig.agentProfiles.flatMap(({ modelTargetId }) => {
+      const target = resolveConfiguredModelTarget(appConfig, modelTargetId)
+      return target ? [[target.id, target] as const] : []
+    })),
     limits: agentLimits, contextConfig,
     onEvent: async payload => { await journal.append(runId, payload) },
   })

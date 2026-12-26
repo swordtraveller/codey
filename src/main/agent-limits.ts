@@ -33,12 +33,13 @@ export function isValidAgentLimitsConfig(value: AgentLimitsConfig): boolean {
 /** One logical completion may try each endpoint, its configured retries and one
  * compatibility retry. Audits run at most once per admitted tool invocation.
  * Freeze the upper bound at run creation, never per worker or retry. */
-export function runBudget(limits: AgentLimitsConfig, model: RuntimeModelConfig, audit?: RuntimeModelConfig): AgentBudget {
+export function runBudget(limits: AgentLimitsConfig, model: RuntimeModelConfig, audit?: RuntimeModelConfig, selectableModels: readonly RuntimeModelConfig[] = []): AgentBudget {
   const attempts = (target: RuntimeModelConfig): number => target.chain.length * (target.retriesPerModel + 2)
+  const maxModelAttempts = Math.max(attempts(model), ...selectableModels.map(attempts))
   const requests = limits.modelRequestsPerRound
   const toolCalls = requests * limits.toolCallsPerRequest
   return {
     requests, toolCalls, children: 0,
-    attempts: requests * attempts(model) + (audit ? toolCalls * attempts(audit) : 0),
+    attempts: requests * maxModelAttempts + (audit ? toolCalls * attempts(audit) : 0),
   }
 }

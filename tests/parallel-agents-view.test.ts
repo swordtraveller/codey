@@ -52,6 +52,24 @@ describe('parallel agent result snapshots', () => {
     }
     expect(parseParallelAgentsView({ id: 'call', parameters: JSON.stringify({ tasks: ['a'], extra: true }) })).toBeNull()
   })
+  it('accepts valid agent profiles for pending and saved cards without exposing role instructions', () => {
+    const profile = { id: 'r', name: 'Reviewer', instructions: 'Private guidance', tools: ['file_read'] }
+    const parameters = JSON.stringify({ tasks: ['review'], agent_profile: profile })
+    const pending = parseParallelAgentsView({ id: 'call', parameters })
+    expect(pending).toMatchObject({ finished: false, agents: [{ task: 'review' }] })
+    expect(JSON.stringify(pending)).not.toContain(profile.instructions)
+    expect(parseParallelAgentsView({ ...input([result(0)]), parameters })?.finished).toBe(true)
+    expect(parseParallelAgentsView({ id: 'call', parameters: JSON.stringify({ tasks: ['review'],
+      agent_profile: { ...profile, tools: ['file_read', 'file_read'] } }) })).toBeNull()
+  })
+  it('restores saved isolated-role mode from the finalized result when arguments omit a mode', () => {
+    const parameters = JSON.stringify({ tasks: ['Edit files'], agent_profile_id: 'isolated-role' })
+    const value = parseParallelAgentsView({ id: 'call', parameters, result: JSON.stringify({
+      success: true, workspace_mode: 'isolated', agent_profile_id: 'isolated-role', agent_profile_name: 'Implementer', results: [result(0)],
+    }) })
+    expect(value).toMatchObject({ workspaceMode: 'isolated', agentProfileId: 'isolated-role', agentProfileName: 'Implementer' })
+  })
+
   it('accepts isolated workspace mode and validates workspace state', () => {
     const parameters = JSON.stringify({ tasks: ['Implement feature'], workspace_mode: 'isolated' })
     const workspace = {
