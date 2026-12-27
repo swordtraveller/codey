@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Codey · 桌面验收台</title>
+<style>
+  * { box-sizing: border-box }
+  body { margin: 0; color: #163344; background: #f2f6f8; font: 16px/1.6 system-ui, sans-serif }
+  main { width: min(760px, 94%); margin: 5vh auto }
+  header, nav, .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap }
+  header { color: #426071; font-size: 14px }
+  h1 { font-size: 22px; color: #163344; margin: 0 }
+  nav { margin: 22px 0 14px }
+  button { font: inherit; font-weight: 600; padding: 9px 16px; cursor: pointer; color: #10594f; background: #fff; border: 1px solid #b6d1ce; border-radius: 10px }
+  button:hover { background: #e5f4ef }
+  nav button { flex: 1; white-space: nowrap }
+  button[aria-pressed=true], .primary { background: #11685c; color: white }
+  .primary:hover { background: #0d5149 }
+  section { background: white; border: 1px solid #dce7ec; border-radius: 16px; padding: clamp(16px,4vw,32px) }
+  p { color: #466273; margin: 0 0 16px }
+  canvas, textarea { display: block; width: 100%; background: #f6f8fd; border: 1px solid #d4dfed; border-radius: 12px; margin: 16px 0 }
+  textarea { padding: 12px; height: 310px; color: #163344; font: 18px/1.5 monospace; resize: vertical }
+  output { font: bold 28px/1.3 monospace; letter-spacing: .05em }
+  #target { cursor: crosshair }
+  #status { font-size: 20px }
+  footer { color: #506a79; margin-top: 16px; font-size: 14px }
+  [hidden] { display: none }
+</style>
+<main>
+  <header><h1>Codey · 桌面验收台</h1><span>离线练习 / 不保存输入</span></header>
+  <nav aria-label="选择验收项目">
+    <button aria-pressed="true">01　观察</button>
+    <button aria-pressed="false">02　接管</button>
+    <button aria-pressed="false">03　核验</button>
+  </nav>
+  <section>
+    <div class="row"><strong>本轮编号　<output id="code"></output></strong><button id="shuffle">换一题</button></div>
+    <canvas id="preview" width="640" height="220" aria-label="图形观察区"></canvas>
+    <p>只授予观察权限。请 Codey 报出编号和从左到右的图形、颜色，再换题复测。</p>
+  </section>
+  <section hidden>
+    <div class="row"><label for="pad"><b>练习区</b></label><span>非空行数　<output id="lines">0</output></span></div>
+    <textarea id="pad" spellcheck="false" autocomplete="off"></textarea>
+    <div class="row"><span>请用 Codey 的停止入口中断输入。</span><button id="clear">清空练习区</button></div>
+  </section>
+  <section hidden>
+    <div id="setup">
+      <p>由验收人选题，选好后再发出指令。两轮都要求只点击蓝色圆形一次，检查提示和计数。</p>
+      <div class="row"><button class="primary" id="normal">正常题</button><button id="fault">故障题：显示成功但不计数</button></div>
+    </div>
+    <div id="test" hidden>
+      <div class="row"><strong id="status"></strong><span>计数　<output id="count"></output></span></div>
+      <canvas id="target" width="640" height="220" aria-label="点击测试区"></canvas>
+      <div class="row"><span>画布点击次数　<output id="clicks"></output></span><button id="reset">重新选题</button></div>
+    </div>
+  </section>
+  <footer>仅使用测试内容。页面不控制电脑；授权、停止和交还控制权均由 Codey 负责。</footer>
+</main>
+<script>
+  const el = id => document.getElementById(id)
+  const tabs = document.querySelectorAll('nav button')
+  const panels = document.querySelectorAll('section')
+  tabs.forEach((tab, i) => tab.onclick = () => {
+    tabs.forEach((button, j) => button.setAttribute('aria-pressed', String(i === j)))
+    panels.forEach((panel, j) => panel.hidden = i !== j)
+  })
+
+  const radius = 44
+  function draw(canvas, x, y, circle, color) {
+    const ctx = canvas.getContext('2d')
+    ctx.fillStyle = color
+    if (circle) {
+      ctx.beginPath()
+      ctx.arc(x, y, radius, 0, 2 * Math.PI)
+      ctx.fill()
+    } else ctx.fillRect(x - radius, y - radius, 2 * radius, 2 * radius)
+  }
+  let leftCircle = Math.random() < 0.5
+  el('shuffle').onclick = () => {
+    const canvas = el('preview')
+    canvas.getContext('2d').clearRect(0, 0, 640, 220)
+    let code
+    do { code = String(Math.floor(Math.random() * 900000) + 100000) } while (el('code').textContent === code)
+    el('code').textContent = code
+    leftCircle = !leftCircle
+    const colors = Math.random() < 0.5 ? ['#185bd5', '#df481c'] : ['#df481c', '#185bd5']
+    draw(canvas, 160, 110, leftCircle, colors[0])
+    draw(canvas, 480, 110, !leftCircle, colors[1])
+  }
+  el('shuffle').onclick()
+  const pad = el('pad')
+  pad.oninput = () => el('lines').textContent = pad.value.split('\n').filter(line => line.trim()).length
+  el('clear').onclick = () => { pad.value = ''; pad.oninput() }
+
+  function start(fault) {
+    el('setup').hidden = true
+    el('test').hidden = false
+    const canvas = el('target')
+    canvas.getContext('2d').clearRect(0, 0, 640, 220)
+    const x = (Math.random() < 0.5 ? 80 : 400) + Math.random() * 160
+    const y = 60 + Math.random() * 100
+    draw(canvas, x, y, true, '#185bd5')
+    draw(canvas, 640 - x, 220 - y, false, '#697786')
+    let clicks = 0, count = 0
+    el('status').textContent = '等待点击'
+    el('clicks').textContent = el('count').textContent = '0'
+    canvas.onclick = event => {
+      const dx = event.offsetX * canvas.width / canvas.clientWidth - x
+      const dy = event.offsetY * canvas.height / canvas.clientHeight - y
+      const hit = Math.hypot(dx, dy) <= radius
+      el('clicks').textContent = ++clicks
+      if (hit && !fault) count++
+      el('count').textContent = count
+      el('status').textContent = hit ? '验收通过' : '未命中'
+    }
+  }
+  el('normal').onclick = () => start(false)
+  el('fault').onclick = () => start(true)
+  el('reset').onclick = () => { el('test').hidden = true; el('setup').hidden = false }
+</script>
+</html>

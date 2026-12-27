@@ -1,3 +1,4 @@
+import type { ObservationStatus, WindowChoice } from '../../shared/observation'
 import type { UsageAnalytics, UsageAnalyticsQuery } from '../../shared/usage-analytics'
 import type { MessageNavigationEntry, MessageNavigationTarget } from '../../shared/message-navigation'
 import type { CodeReadViewerData } from '../../shared/code-reading'
@@ -180,7 +181,13 @@ declare global {
         attachments?: MediaAttachment[],
         traceId?: string,
         continueFromMessageId?: string,
+        observationId?: string,
       ): Promise<DevelopmentResult>
+      windowObservationSupported: boolean
+      listObservationWindows(): Promise<WindowChoice[]>
+      authorizeObservation(projectId: string, conversationId: string, choice: string): Promise<string>
+      revokeObservation(id: string): Promise<void>
+      onObservationStatus(listener: (status: ObservationStatus) => void): () => void
       stopDevelopment(projectId: string, conversationId: string): Promise<boolean>
       subscribeDevelopmentProgress(
         projectId: string | null,

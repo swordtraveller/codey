@@ -96,6 +96,8 @@ import {
 import { log } from './logger'
 import { BridgeHandoverService } from './bridge'
 import { getFrontendServer, onFrontendServerEnded, stopAllFrontendServers } from './frontend-runtime'
+import { WindowObserver, type Observe } from './window-observer'
+import { windowsObservation } from './windows-observation'
 import { captureDisplay, copyImageToClipboard, createImageAttachment, cropScreenshot } from './screenshot'
 import { closeAllPreviewWindows, closePreviewWindow, openPreviewWindow } from './preview-window'
 import { createModelConfigSnapshot, isValidModelTargetId, resolveConversationModel, resolveAuditModelTarget } from './model-config'
@@ -195,6 +197,13 @@ type PendingScreenshot = {
 const pendingScreenshots = new Map<string, PendingScreenshot>()
 onFrontendServerEnded(closePreviewWindow)
 let mainWindow: BrowserWindow | null = null
+const observer = new WindowObserver(windowsObservation)
+
+function requireMainFrame(event: Electron.IpcMainInvokeEvent): void {
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents ||
+      event.senderFrame !== mainWindow.webContents.mainFrame) throw new Error('Main window required')
+}
+
 let keepAwakeBlockerId: number | null = null
 let keepAwakeEnabled = false
 let keepAwakeOnlyWhileWorking = true
@@ -730,6 +739,7 @@ async function developProject(
   onProjectUpdated?: (project: Project) => void,
   traceId: string = randomUUID(),
   continueFromMessageId?: string,
+  observe?: Observe,
 ): Promise<DevelopmentResult> {
   const totalStartedAt = performance.now()
   const normalizedContent = content.trim()
@@ -755,8 +765,8 @@ async function developProject(
     project.skillSelection,
     conversation.skillSelection,
   )
-  const enabledSkills = await getInstalledSkillsByIds(effectiveSkillIds)
-  const enabledKnowledgeBases = await getKnowledgeBasesByIds(resolveKnowledgeBaseSelection(
+  const enabledSkills = observe ? [] : await getInstalledSkillsByIds(effectiveSkillIds)
+  const enabledKnowledgeBases = observe ? [] : await getKnowledgeBasesByIds(resolveKnowledgeBaseSelection(
     appConfig.defaultKnowledgeBaseIds,
     project.knowledgeBaseSelection,
     conversation.knowledgeBaseSelection,
@@ -868,7 +878,7 @@ async function developProject(
   })
   const agent = kernel.root
   const { agentId } = agent
-  const commandRuntime: CommandExecutorRuntime | undefined = appConfig.developerMode
+  const commandRuntime: CommandExecutorRuntime | undefined = !observe && appConfig.developerMode
     ? {
         conversationId,
         signal: agent.signal,
@@ -916,7 +926,7 @@ async function developProject(
       .then(() => recordPerformanceTrace({ traceId, scope: 'main', phase: 'context-persist', projectId, conversationId, durationMs: performance.now() - contextPersistStartedAt }))
       .catch((error) => log.warn('context.latest-user.persist.failed', error))
     recordPerformanceTrace({ traceId, scope: 'main', phase: 'context-persist-enqueue', projectId, conversationId })
-    const mcpProvider = await createMcpToolProvider(
+    const mcpProvider = observe ? undefined : await createMcpToolProvider(
       appConfig.mcpServers,
       project.folders[0]?.path,
       agent.signal,
@@ -945,7 +955,7 @@ async function developProject(
           conversationId,
           projectId,
           traceId,
-          agent, parallelAgents,
+          agent, parallelAgents, observe,
           latestUserMessageId: userMessageId,
           lastUsedModelId: conversation.lastUsedModelId,
           allowCustomStrategy,
@@ -987,7 +997,7 @@ async function developProject(
       }
     } finally {
       // Resource cleanup must not prevent persisting the turn or releasing the UI.
-      if (mcpProvider.close) {
+      if (mcpProvider?.close) {
         const cleanup = new AbortController()
         const timer = setTimeout(() => cleanup.abort(), 3000)
         try { await abortable(Promise.resolve().then(() => mcpProvider.close!()), cleanup.signal) }
@@ -1027,8 +1037,10 @@ async function developProject(
     await journal.append(runId, { type: 'run-finished', agentId, status: result.stopped ? 'stopped' : result.error ? 'failed' : 'normal', error: result.error })
     runFinished = true
     await removeRunSnapshot(checkpointPath).catch((error) => log.warn('conversation.checkpoint.cleanup-failed', error))
-    for (const message of snapshotMessages(finalSnapshot)) {
-      if (message.content) await captureCodeReadSnapshots(project, conversationId, message.id, message.content)
+    if (!observe) {
+      for (const message of snapshotMessages(finalSnapshot)) {
+        if (message.content) await captureCodeReadSnapshots(project, conversationId, message.id, message.content)
+      }
     }
     recordPerformanceTrace({
       traceId, scope: 'main', phase: 'develop-total', projectId, conversationId,
@@ -1082,6 +1094,7 @@ async function developProject(
 async function processBridgeMessage(message: import('../shared/bridge').HandoverUserMessage): Promise<boolean> {
   if (modelConfigurationSaving || getConversationState(message.projectId, message.conversationId) !== 'idle') return false
   const key = conversationKey(message.projectId, message.conversationId)
+  if (observer.active(key)) return false
   const controller = new AbortController()
   const publishProject = (project: Project): void => {
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('project:updated', projectForRenderer(project))
@@ -1152,11 +1165,18 @@ function createMainWindow(): void {
   })
   registerExternalLinkNavigation(window.webContents)
   mainWindow = window
+  window.webContents.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => {
+    if (mainFrame && !inPlace) observer.revoke()
+  })
+  window.webContents.on('render-process-gone', () => observer.revoke())
   notificationManager.setMainWindow(window)
   const webContentsId = window.webContents.id
   window.on('closed', () => {
     developmentProgressSubscriptions.delete(webContentsId)
-    if (mainWindow === window) mainWindow = null
+    if (mainWindow === window) {
+      observer.revoke()
+      mainWindow = null
+    }
     for (const debugWindow of contextDebugWindows.values()) debugWindow.close()
     contextDebugWindows.clear()
     closeAllPendingScreenshots()
@@ -1677,6 +1697,19 @@ app.whenReady().then(async () => {
     ensureIdle(projectId, conversationId)
     return setConversationArchived(projectId, conversationId, archived).then(projectForRenderer)
   })
+  ipcMain.handle('observation:list', event => {
+    requireMainFrame(event)
+    return observer.list()
+  })
+  ipcMain.handle('observation:authorize', (event, projectId: string, conversationId: string, choice: string) => {
+    requireMainFrame(event)
+    if (getConversationState(projectId, conversationId) !== 'idle') throw new Error('Conversation busy')
+    return observer.authorize(conversationKey(projectId, conversationId), choice)
+  })
+  ipcMain.handle('observation:revoke', (event, id: string) => {
+    requireMainFrame(event)
+    if (typeof id === 'string') observer.revoke(id)
+  })
   ipcMain.handle('clipboard:screenshot', async (_event, hideWindow: boolean) => {
     if (!mainWindow || mainWindow.isDestroyed()) throw new Error('Main window is unavailable')
     const captured = await captureDisplay(mainWindow, hideWindow)
@@ -1711,12 +1744,32 @@ app.whenReady().then(async () => {
   })
 
   ipcMain.handle('conversations:runtime-states', () => Object.fromEntries(conversationStates))
-  ipcMain.handle('development:send', async (event, projectId: string, conversationId: string, content: string, images: ImageAttachment[] = [], attachments: MediaAttachment[] = [], traceId?: string, continueFromMessageId?: string) => {
+  ipcMain.handle('development:send', async (event, projectId: string, conversationId: string, content: string, images: ImageAttachment[] = [], attachments: MediaAttachment[] = [], traceId?: string, continueFromMessageId?: string, observationId?: string) => {
     if (modelConfigurationSaving || getConversationState(projectId, conversationId) !== 'idle') {
       return { writtenFiles: [], error: 'A conversation round or debug operation is already running' }
     }
     const key = conversationKey(projectId, conversationId)
+    if (observationId !== undefined || observer.active(key)) requireMainFrame(event)
+    const binding = observationId ? observer.bind(key, observationId) : undefined
+    if ((observationId !== undefined || observer.active(key)) && !binding) {
+      return { writtenFiles: [], error: '请重新授权观察窗口 / Window authorization required' }
+    }
     const controller = new AbortController()
+    const signal = binding ? AbortSignal.any([controller.signal, binding.signal]) : controller.signal
+    const observe: Observe | undefined = binding && (async turn => {
+      try {
+        const result = await binding.read(turn)
+        if (!event.sender.isDestroyed()) event.sender.send('observation:status', {
+          id: observationId, unavailable: false, title: result.title, hasControls: Boolean(result.controls), capturedAt: Date.now(),
+        })
+        return result
+      } catch {
+        turn.throwIfAborted()
+        binding.signal.throwIfAborted()
+        if (!event.sender.isDestroyed()) event.sender.send('observation:status', { id: observationId, unavailable: true })
+        throw new Error('目标窗口不可用，请检查窗口是否关闭、最小化或禁止截图。停止观察后请重新授权。 / Window unavailable. Stop observing and authorize again.')
+      }
+    })
     const startedAt = Date.now()
     conversationControllers.set(key, controller)
     publishDevelopmentProgress(event.sender, projectId, conversationId, { type: 'reset' })
@@ -1724,9 +1777,9 @@ app.whenReady().then(async () => {
     try {
       const result = await developProject(projectId, conversationId, content, images, attachments, (update) => {
         publishDevelopmentProgress(event.sender, projectId, conversationId, update)
-      }, controller.signal, startedAt, (project) => {
+      }, signal, startedAt, (project) => {
         if (!event.sender.isDestroyed()) event.sender.send('project:updated', projectForRenderer(project))
-      }, traceId, continueFromMessageId)
+      }, traceId, continueFromMessageId, observe)
       if (!result.error && !result.stopped) {
         void bridgeHandover.sync(getProjects).catch((error) => log.warn('bridge.sync.failed', error))
       }

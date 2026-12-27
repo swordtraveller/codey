@@ -68,6 +68,7 @@ import { getSettingsChanges } from './settings-changes'
 import { SkillsSettingsPanel } from './components/SkillsSettingsPanel'
 import { KnowledgeBaseSettingsPanel } from './components/KnowledgeBaseSettingsPanel'
 import { AppPreferencesPanel } from './components/AppPreferencesPanel'
+import { ObservationBar, ObservationPicker, type ObservationGrant } from './components/WindowObservation'
 import { Composer } from './components/Composer'
 import { useConversationRuntime } from './hooks/useConversationRuntime'
 import { ConversationMessages } from './components/ConversationMessages'
@@ -331,6 +332,16 @@ export function App(): React.JSX.Element {
     ? conversationStates[activeConversationKey] ?? 'idle'
     : 'idle'
   const interactionLocked = activeConversationState !== 'idle' || turnCoordinator.isBusy(activeConversationKey) || Boolean(immediateQueueMessages[activeConversationKey])
+  const [pickerKey, setPickerKey] = useState<string>()
+  const [grant, setGrant] = useState<ObservationGrant>()
+  const observation = grant?.conversationKey === activeConversationKey ? grant : undefined
+  useEffect(() => {
+    setPickerKey(undefined)
+    setGrant(current => current?.conversationKey === activeConversationKey ? current : undefined)
+  }, [activeConversationKey])
+  useLayoutEffect(() => {
+    if (grant) return () => { void window.codey.revokeObservation(grant.id) }
+  }, [grant])
   const activeQueue = activeConversationKey ? messageQueues[activeConversationKey] ?? [] : []
 
   const projectSettings = useProjectSettings({
@@ -381,13 +392,13 @@ export function App(): React.JSX.Element {
     ))
   const modelIssue = activeProject && activeConversation ? modelReadinessIssue(config, activeProject, activeConversation) : null
   const canSend = Boolean(!modelIssue && messageHistory.loaded && configured && activeProject?.folders.length && activeConversation && !interactionLocked && !conversationContextConfigInvalid)
-  const queueEnabled = Boolean(!modelIssue && messageHistory.loaded && configured && activeProject?.folders.length && activeConversation && conversationWorking && !conversationContextConfigInvalid)
+  const queueEnabled = Boolean(!observation && !modelIssue && messageHistory.loaded && configured && activeProject?.folders.length && activeConversation && conversationWorking && !conversationContextConfigInvalid)
   const lastUserMessage = activeConversation
     ? [...activeConversation.messages].reverse().find((message) => message.role === 'user')
     : undefined
-  const lastUserMessageId = activeConversationState === 'idle' ? lastUserMessage?.id : undefined
+  const lastUserMessageId = !observation && activeConversationState === 'idle' ? lastUserMessage?.id : undefined
   const continueConversation = (): void => {
-    if (!lastUserMessage || !canSend) return
+    if (!lastUserMessage || !canSend || observation) return
     const prompts = [t('continuePromptAbnormal'), t('continuePromptNormal')]
     const lastTurn = lastUserMessage.turn
       ?? (conversationTurn?.userMessageId === lastUserMessage.id ? conversationTurn : undefined)
@@ -1295,7 +1306,7 @@ export function App(): React.JSX.Element {
         })
         beginTurn({ projectId, conversationId, userMessageId, traceId })
         window.codey.recordPerformanceTrace({ traceId, scope: 'renderer', phase: 'develop-ipc', projectId, conversationId })
-        const result = await window.codey.develop(projectId, conversationId, content, images, attachments, traceId, continueFromMessageId)
+        const result = await window.codey.develop(projectId, conversationId, content, images, attachments, traceId, continueFromMessageId, observation?.id)
         if (result.project) {
           const updatedConversation = result.project.conversations.find(
             (conversation) => conversation.id === conversationId,
@@ -1762,7 +1773,26 @@ export function App(): React.JSX.Element {
 
           {error && <p className="composer-error" role="alert">{error}</p>}
           {modelIssue && <p className="composer-error" role="alert">{t(modelIssue)}</p>}
+          {pickerKey && pickerKey === activeConversationKey && activeProject && activeConversation && (
+            <ObservationPicker
+              projectId={activeProject.id}
+              conversationId={activeConversation.id}
+              supported={Boolean(effectiveModelConfig?.supportsImageInput)}
+              onClose={next => {
+                setPickerKey(undefined)
+                if (next && next.conversationKey !== activeConversationKeyRef.current) {
+                  void window.codey.revokeObservation(next.id)
+                  return
+                }
+                setGrant(next)
+                setError(next ? '' : t('observationDenied'))
+              }}
+            />
+          )}
+          {observation && <ObservationBar key={observation.id} grant={observation} stop={() => setGrant(undefined)} />}
           <Composer
+            onObserve={window.codey.windowObservationSupported && !observation && !activeQueue.length
+              ? () => setPickerKey(activeConversationKey) : undefined}
             key={activeConversationKey || 'no-conversation'}
             canSend={canSend}
             supportsImageInput={effectiveModelConfig?.supportsImageInput ?? false}

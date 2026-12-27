@@ -57,6 +57,7 @@ type ComposerProps = {
   stopping: boolean
   onError: (message: string) => void
   onNetworkAccessChange: (enabled: boolean) => void
+  onObserve?: () => void
   onStop: () => void
   onSubmit: (content: string, images: ImageAttachment[], attachments: MediaAttachment[]) => boolean
 }
@@ -77,6 +78,7 @@ export const Composer = memo(function Composer({
   stopping,
   onError,
   onNetworkAccessChange,
+  onObserve,
   onStop,
   onSubmit,
 }: ComposerProps): React.JSX.Element {
@@ -329,6 +331,12 @@ export const Composer = memo(function Composer({
           </Button>
           {attachmentMenuOpen && (
             <div className="attachment-menu-popover" role="menu">
+              {onObserve && (
+                <Button appearance="subtle" className="attachment-menu-item" role="menuitem" type="button"
+                  onClick={() => { setAttachmentMenuOpen(false); onObserve() }}>
+                  {t('observeWindow')}
+                </Button>
+              )}
               <Button
                 appearance="subtle"
                 className="attachment-menu-item" disabled={!supportsImageInput}

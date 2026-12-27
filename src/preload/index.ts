@@ -1,3 +1,4 @@
+import type { ObservationStatus } from '../shared/observation'
 import type { UsageAnalytics, UsageAnalyticsQuery } from '../shared/usage-analytics'
 import type { MessageNavigationEntry, MessageNavigationTarget } from '../shared/message-navigation'
 import type { CodeReadViewerData } from '../shared/code-reading'
@@ -233,8 +234,18 @@ contextBridge.exposeInMainWorld(
       ipcRenderer.invoke('conversations:set-archived', projectId, conversationId, archived),
     setConversationReadState: (projectId: string, conversationId: string, lastReadMessageId: string | null, lastReadAt: number | null) =>
       ipcRenderer.invoke('conversations:set-read-state', projectId, conversationId, lastReadMessageId, lastReadAt),
-    develop: (projectId: string, conversationId: string, content: string, images: ImageAttachment[] = [], attachments: MediaAttachment[] = [], traceId?: string, continueFromMessageId?: string) =>
-      ipcRenderer.invoke('development:send', projectId, conversationId, content, images, attachments, traceId, continueFromMessageId),
+    develop: (projectId: string, conversationId: string, content: string, images: ImageAttachment[] = [], attachments: MediaAttachment[] = [], traceId?: string, continueFromMessageId?: string, observationId?: string) =>
+      ipcRenderer.invoke('development:send', projectId, conversationId, content, images, attachments, traceId, continueFromMessageId, observationId),
+    windowObservationSupported: process.platform === 'win32',
+    listObservationWindows: () => ipcRenderer.invoke('observation:list'),
+    authorizeObservation: (projectId: string, conversationId: string, choice: string) =>
+      ipcRenderer.invoke('observation:authorize', projectId, conversationId, choice),
+    revokeObservation: (id: string) => ipcRenderer.invoke('observation:revoke', id),
+    onObservationStatus: (listener: (status: ObservationStatus) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, status: ObservationStatus) => listener(status)
+      ipcRenderer.on('observation:status', handler)
+      return () => ipcRenderer.removeListener('observation:status', handler)
+    },
     screenshot: (hideWindow: boolean) => ipcRenderer.invoke('clipboard:screenshot', hideWindow),
     onScreenshotSource: (listener: (source: ScreenshotSource) => void) => {
       const handler = (_event: Electron.IpcRendererEvent, source: ScreenshotSource) => listener(source)

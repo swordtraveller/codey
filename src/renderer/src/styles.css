@@ -1218,6 +1218,35 @@ h1 {
   font-size: 18px;
 }
 
+.observation-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: min(calc(100% - 64px), 760px);
+  margin: 0 auto 8px;
+  padding: 6px 10px;
+  background: #edf6ff;
+  border: 1px solid #b4d6fa;
+  border-radius: 8px;
+  color: #174977;
+  font-size: 12px;
+}
+
+.observation-bar bdi {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.observation-select {
+  width: 100%;
+  min-width: 0;
+  padding: 8px;
+  border: 1px solid #999;
+  border-radius: 4px;
+}
+
 .composer-error {
   width: min(calc(100% - 64px), 760px);
   margin: 0 auto 8px;
