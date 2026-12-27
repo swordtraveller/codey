@@ -2,7 +2,7 @@ import { Button, Field, Select } from '@fluentui/react-components'
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { UsageAnalytics } from '../../../shared/usage-analytics'
-import { buildUsageCalendar, parseLocalDate, type UsageCalendarCell } from '../../../shared/usage-calendar'
+import { buildUsageCalendar, formatDailyTokenTotal, parseLocalDate, type UsageCalendarCell } from '../../../shared/usage-calendar'
 
 type Props = { revision: number; selectedDate?: string; onSelectDate: (date: string) => void }
 const format = (value: number | null): string => value === null ? '—' : value.toLocaleString()
@@ -57,7 +57,7 @@ export function UsageCalendar({ revision, selectedDate, onSelectDate }: Props): 
     const state = t(`usageCalendarState_${cell.state}`)
     if (cell.state === 'empty') return `${cell.date} · ${state}`
     if (!day || cell.state === 'future') return `${cell.date} · ${state}`
-    return t('usageCalendarDay', { date: cell.date, state, total: format(day.totalTokens), input: format(day.inputTokens), output: format(day.outputTokens),
+    return t('usageCalendarDay', { date: cell.date, state, total: formatDailyTokenTotal(day.totalTokens), input: format(day.inputTokens), output: format(day.outputTokens),
       calls: day.calls, coverage: day.calls ? `${(100 * day.completeCalls / day.calls).toFixed(1)}%` : '—' })
   }
   const cells = calendar?.weeks.flat() ?? []

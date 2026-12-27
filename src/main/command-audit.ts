@@ -1,3 +1,9 @@
+import { randomUUID } from 'node:crypto'
+import type { AgentScope } from '../core/runtime/agent-runtime'
+import { modelUsageTotal, parseModelUsage, type ModelUsage } from '../shared/model-usage'
+import type { RunEventPayload } from '../shared/task-run'
+import { countContextTokens } from './context-utils'
+import { abortable } from './abortable'
 import type { ModelConfig, RuntimeModelConfig, ModelChainMember, CommandReviewStep } from '../shared/types'
 
 export type AuditModelTarget = ModelConfig | RuntimeModelConfig
@@ -77,6 +83,9 @@ export async function requestAuditVerdict(options: {
   target: AuditModelTarget
   sessionModelName?: string
   signal?: AbortSignal
+  chargeAttempt?: () => void
+  reserveTokens?: AgentScope['reserveTokens']
+  onModelEvent?: (event: RunEventPayload) => void
   onStep?: (step: CommandReviewStep) => void
 }): Promise<AuditResult> {
   const { target, signal } = options
@@ -123,28 +132,40 @@ export async function requestAuditVerdict(options: {
       controller.signal.addEventListener('abort', abortMember, { once: true })
       const memberTimeout = setTimeout(abortMember, AUDIT_MEMBER_TIMEOUT_MS)
       let jsonModeSupported = true
+      let providerAttempt = 0
       try {
         for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
           if (controller.signal.aborted) return stopped()
           if (memberController.signal.aborted) { lastReason = 'member time limit exceeded'; break }
           report(label + ': attempt ' + attempt + '/' + maxAttempts)
+          if (controller.signal.aborted) return stopped()
+          options.chargeAttempt?.()
+          const messages = [{ role: 'user', content: basePrompt + (attempt > 1
+            ? '\nOutput ONLY the JSON verdict now, nothing else.' : '') }]
+          const output = attempt > 1 ? 2_000 : 800
+          const reservation = options.reserveTokens?.(countContextTokens({ messages }), output, true)
+          const event = { type: 'model-call' as const, purpose: 'audit' as const, callId: randomUUID(),
+            model: member.modelName, modelId: member.modelId, modelLabel: member.label, providerId: member.providerId,
+            provider: member.providerName, requestIndex: 0, attempt: ++providerAttempt, reservedTokens: reservation?.reserved }
+          const started = performance.now()
+          options.onModelEvent?.({ ...event, phase: 'started' })
+          let usage: ModelUsage | undefined
+          let received = false
           try {
             const body: Record<string, unknown> = {
-              model: member.modelName,
-              messages: [{ role: 'user', content: basePrompt + (attempt > 1
-                ? '\nOutput ONLY the JSON verdict now, nothing else.' : '') }],
-              max_tokens: attempt > 1 ? 2_000 : 800,
-              temperature: 0,
+              model: member.modelName, messages, max_tokens: reservation?.maxOutput ?? output, temperature: 0,
             }
             if (jsonModeSupported) body.response_format = { type: 'json_object' }
-            const response = await fetch(member.baseUrl.replace(/\/+$/, '') + '/chat/completions', {
+            const response = await abortable(fetch(member.baseUrl.replace(/\/+$/, '') + '/chat/completions', {
               method: 'POST',
               headers: { 'content-type': 'application/json', authorization: 'Bearer ' + member.apiKey },
               body: JSON.stringify(body), signal: memberController.signal,
-            })
+            }), memberController.signal, late => { void late.body?.cancel().catch(() => undefined) })
             if (!response.ok) {
-              const detail = await response.text()
+              const detail = await abortable(response.text(), memberController.signal)
               if (controller.signal.aborted) return stopped()
+              try { usage = parseModelUsage(JSON.parse(detail)?.usage) }
+              catch { /* Plain-text errors have no provider counters. */ }
               // Drop JSON mode only for an explicit unsupported-parameter error.
               if (jsonModeSupported && [400, 422].includes(response.status) &&
                 /response_format|json_object/i.test(detail) &&
@@ -156,9 +177,11 @@ export async function requestAuditVerdict(options: {
               }
               throw new Error('HTTP ' + response.status)
             }
-            const payload = await response.json() as { choices?: Array<{ message?: { content?: unknown; refusal?: unknown } }> }
+            const payload = await abortable(response.json(), memberController.signal) as { usage?: unknown; choices?: Array<{ message?: { content?: unknown; refusal?: unknown } }> }
             if (controller.signal.aborted) return stopped()
             if (memberController.signal.aborted) throw new Error('member time limit exceeded')
+            usage = parseModelUsage(payload.usage)
+            received = true
             const message = payload.choices?.[0]?.message
             if (typeof message?.refusal === 'string' && message.refusal.trim()) {
               return { status: 'deny', reason: message.refusal, modelName: label }
@@ -172,6 +195,10 @@ export async function requestAuditVerdict(options: {
               : error instanceof Error ? error.message : 'audit request failed'
             report(label + ': ' + lastReason)
             if (memberController.signal.aborted) break
+          } finally {
+            reservation?.settle(usage && modelUsageTotal(usage))
+            options.onModelEvent?.({ ...event, phase: received ? 'finished' : 'failed', usage,
+              durationMs: Math.max(0, performance.now() - started) })
           }
         }
       } finally {

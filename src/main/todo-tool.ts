@@ -81,7 +81,7 @@ export const todoToolDefinition = {
   },
 }
 
-export function createTodoToolProvider(journal: TaskRunJournal, runId: string, taskId: string): AgentToolProvider {
+export function createTodoToolProvider(journal: TaskRunJournal, runId: string, taskId: string, agentId?: string): AgentToolProvider {
   let items = journal.latestTodoItems(taskId)
   return {
     tools: [],
@@ -98,7 +98,7 @@ export function createTodoToolProvider(journal: TaskRunJournal, runId: string, t
         snapshot = { kind: 'todo-snapshot', version: 1, success: false, action,
           items: items.map((item) => ({ ...item })), changes: [], error: error instanceof Error ? error.message : 'Invalid Todo request' }
       }
-      await journal.append(runId, { type: 'todo-snapshot', toolCallId: toolCall.id, taskId, snapshot })
+      await journal.append(runId, { type: 'todo-snapshot', agentId, toolCallId: toolCall.id, taskId, snapshot })
       items = snapshot.items
       return JSON.stringify(snapshot)
     },

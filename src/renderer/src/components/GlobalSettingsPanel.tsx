@@ -28,8 +28,9 @@ import {
   interpreterLabels,
 } from './CommandReviewSettings'
 import { ContextSettingsFields } from './ContextSettingsFields'
+import { AgentProfilesSettings } from './AgentProfilesSettings'
 
-export type GlobalSettingsTab = 'model' | 'agentLimits' | 'command' | 'context' | 'skills' | 'knowledgeBases'
+export type GlobalSettingsTab = 'model' | 'agentProfiles' | 'agentLimits' | 'command' | 'context' | 'skills' | 'knowledgeBases'
 
 export type GlobalSettingsPanelProps = {
   selectedTab: GlobalSettingsTab
@@ -37,6 +38,7 @@ export type GlobalSettingsPanelProps = {
   configDraft: AppConfig
   onConfigDraftChange: (updater: (current: AppConfig) => AppConfig) => void
   interactionLocked: boolean
+  modelTargets: Array<{ id: string; label: string }>
   sortedModelGroups: ModelGroupConfig[]
   sortedModels: ModelLink[]
   flatModelConfigs: ModelConfig[]
@@ -72,6 +74,7 @@ export function GlobalSettingsPanel({
   interactionLocked,
   sortedModelGroups,
   sortedModels,
+  modelTargets,
   flatModelConfigs,
   onOpenSyntaxHelp,
   shellDetection,
@@ -105,6 +108,7 @@ export function GlobalSettingsPanel({
         onTabSelect={(_, data) => onTabSelect(data.value as GlobalSettingsTab)}
       >
         <Tab value="model">{t('globalTabModel')}</Tab>
+        <Tab value="agentProfiles">{t('agentProfiles')}</Tab>
         <Tab value="agentLimits">{t('globalTabAgentLimits')}</Tab>
         <Tab value="command">{t('globalTabCommand')}</Tab>
         <Tab value="context">{t('globalTabContext')}</Tab>
@@ -136,6 +140,8 @@ export function GlobalSettingsPanel({
           </Select>
         </Field>
       )}
+
+      {selectedTab === 'agentProfiles' && <AgentProfilesSettings profiles={configDraft.agentProfiles} modelTargets={modelTargets} disabled={interactionLocked} onChange={(agentProfiles) => onConfigDraftChange(current => ({ ...current, agentProfiles }))} />}
 
       {selectedTab === 'agentLimits' && (
         <AgentLimitsFields

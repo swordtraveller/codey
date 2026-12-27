@@ -88,7 +88,7 @@ export const dagToolDefinition = {
   },
 }
 
-export function createDagToolProvider(journal: TaskRunJournal, runId: string, taskId: string): AgentToolProvider {
+export function createDagToolProvider(journal: TaskRunJournal, runId: string, taskId: string, agentId?: string): AgentToolProvider {
   // Serialize mutations, including concurrent tool calls, before reading their starting state.
   let queue: Promise<unknown> = Promise.resolve()
   return {
@@ -107,7 +107,7 @@ export function createDagToolProvider(journal: TaskRunJournal, runId: string, ta
           snapshot = { kind: 'dag-snapshot', version: 1, success: false, action, nodes, readyNodeIds: readyDagNodeIds(nodes),
             error: error instanceof Error ? error.message : 'Invalid DAG request' }
         }
-        await journal.append(runId, { type: 'dag-snapshot', toolCallId: toolCall.id, taskId, snapshot })
+        await journal.append(runId, { type: 'dag-snapshot', agentId, toolCallId: toolCall.id, taskId, snapshot })
         return JSON.stringify(snapshot)
       }
       const result = queue.then(execute)

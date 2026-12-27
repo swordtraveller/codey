@@ -13,6 +13,7 @@ export async function executeAgentToolProviders(
   signal?: AbortSignal,
 ): Promise<string | undefined> {
   for (const provider of providers) {
+    signal?.throwIfAborted()
     const result = await provider.execute(toolCall, signal)
     if (result !== undefined) return result
   }

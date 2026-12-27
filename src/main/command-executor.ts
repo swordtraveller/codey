@@ -39,6 +39,9 @@ export type CommandExecutionAudit = Pick<ContextAuditEvent, 'description' | 'sim
 export type CommandExecutorRuntime = {
   conversationId: string
   signal?: AbortSignal
+  chargeAuditAttempt?: () => void
+  reserveAuditTokens?: Parameters<typeof requestAuditVerdict>[0]['reserveTokens']
+  onAuditModelEvent?: Parameters<typeof requestAuditVerdict>[0]['onModelEvent']
   sessionModelName?: string
   /** Rule pool for this conversation, highest precedence first (runtime
    *  memory, conversation, project, global). Settings live in config.review. */
@@ -387,6 +390,9 @@ export async function executeCommand(options: {
           environment: `${effectiveInterpreter}/${effectiveEnvironment}`,
           timeoutSeconds, durationGateSeconds: review.durationAllowSeconds,
           target: auditModel, sessionModelName: runtime.sessionModelName, signal: runtime.signal,
+          chargeAttempt: runtime.chargeAuditAttempt,
+          reserveTokens: runtime.reserveAuditTokens,
+          onModelEvent: runtime.onAuditModelEvent,
           onStep: (step) => {
             recordStep(step)
             audit.push({ description: 'model audit: ' + step.detail, simulated: false })

@@ -319,6 +319,24 @@ async function runTests(): Promise<unknown> {
   window.confirm = originalConfirm
   passed.push('online translation: action order, consent, original text, safe rendering, collapse and retry')
 
+  await i18n.changeLanguage('zh-CN')
+  const error = 'All models in the chain failed (model): 网络连接中断\n<details>raw diagnostic</details>'
+  const failedMessage: ChatMessage = { ...user('failed'), turn: { startedAt: 0, endedAt: 48000, result: 'other', error,
+    tokenUsage: { totalTokens: 12_000_000, partial: false } } }
+  root.render(<div ref={scrollRef} style={{ height: 480, width: 720, overflow: 'auto' }}>
+    <ConversationMessages messages={[failedMessage]} projectId="p" conversationId="failed" lastUserMessageId="failed" onContinue={() => {}}
+      pagination={{ hasOlder: false, loading: false, loadOlder: async () => {} }} scrollContainerRef={scrollRef} shouldStickToBottom />
+  </div>)
+  await pause()
+  const status = document.querySelector<HTMLElement>('.turn-stopwatch summary')
+  assert(status && status.textContent === 'Token 用量 12M · 用时 48 秒 · 异常：网络连接中断', 'short turn error')
+  assert(!document.querySelector('.turn-stopwatch pre'), 'error details start collapsed')
+  status.click()
+  await pause()
+  const errorBody = document.querySelector('.turn-stopwatch pre')
+  assert(errorBody?.textContent === error && !errorBody.children.length, 'full error expands as plain text')
+  passed.push('turn status: compact usage and duration, expandable error details as plain text')
+
   root.unmount()
   return { passed, maxMounted }
 }

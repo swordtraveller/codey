@@ -1,3 +1,4 @@
+import { createProjectAgentRuntime, parallelAgentTools, reportReader, workspaceReader } from './parallel-agents'
 import { RunCheckpoint, removeRunSnapshot, snapshotMessages } from './run-checkpoint'
 import { finishConversationRun, runCheckpointPath } from './workspace'
 import { abortable } from './abortable'
@@ -9,6 +10,7 @@ import { randomUUID } from 'node:crypto'
 import { access, appendFile } from 'node:fs/promises'
 import { registerMessageNavigation } from './message-navigation-window'
 import { registerCodeReadingWindow } from './code-reading-window'
+import { registerParallelAgentsWindow } from './parallel-agents-window'
 import { registerExternalLinkNavigation } from './external-link-navigation'
 import { captureCodeReadSnapshots, getCodeReadSnapshot } from './code-reading'
 import { getConversationNavigation } from './workspace'
@@ -46,7 +48,7 @@ import type {
   Project,
   ResourceSelectionOverride,
 } from '../shared/types'
-import { defaultCommandExecutionConfig, defaultContextManagementConfig, defaultStrategyPrompt, deriveContextBudgets, layeredStrategyPrompt } from '../shared/types'
+import { defaultAgentLimitsConfig, defaultCommandExecutionConfig, defaultContextManagementConfig, defaultStrategyPrompt, deriveContextBudgets, layeredStrategyPrompt } from '../shared/types'
 import { validateImageAttachments } from '../shared/image-attachments'
 import { validateMediaAttachments } from '../shared/media-attachments'
 import {
@@ -55,6 +57,8 @@ import {
   createDevelopmentProgressState,
 } from '../shared/development-progress'
 import { buildAgentContext, develop, createAgentSystemMessage } from './agent'
+import { turnDiagnostics } from '../shared/turn-diagnostics'
+import { turnOutcome, turnTokenUsage } from '../shared/conversation-turn'
 import { TaskRunJournal } from './task-run-journal'
 import { createDagToolProvider } from './dag-tool'
 import { createTodoToolProvider } from './todo-tool'
@@ -95,6 +99,7 @@ import { getFrontendServer, onFrontendServerEnded, stopAllFrontendServers } from
 import { captureDisplay, copyImageToClipboard, createImageAttachment, cropScreenshot } from './screenshot'
 import { closeAllPreviewWindows, closePreviewWindow, openPreviewWindow } from './preview-window'
 import { createModelConfigSnapshot, isValidModelTargetId, resolveConversationModel, resolveAuditModelTarget } from './model-config'
+import { resolveModelTarget as resolveConfiguredModelTarget } from '../shared/model-targets'
 import { fetchModelCapabilities } from './model-capabilities'
 import { listProviderModels, testModelConnectivity, testProviderConnectivity } from './model-connectivity'
 import { buildAuditPromptTemplate } from './command-executor'
@@ -358,6 +363,9 @@ async function fileExists(path: string): Promise<boolean> {
 /** Returns-tool descriptions for the help viewer; tools not in this map get a
  *  generic note. Keys are tool function names. */
 const toolReturnsNotes: Record<string, string> = {
+  read_agent_report: 'Original text from this run, with a next_offset cursor or null at the end.',
+  read_agent_workspace: 'Current-turn workspace status, changed paths and optional diff preview. Explicitly apply or discard; unapplied worktrees are removed at turn end.',
+  parallel_agents: 'Ordered reports with optional isolated workspace previews: each result includes index, agentId, state and a report preview or error. Follow next_offset on truncated previews with read_agent_report. Successful reports are retained on partial failure.',
   file_read: 'The UTF-8 text content of the file.',
   file_write: 'Confirmation that the file was written.',
   file_patch: 'Confirmation that the snippet was replaced.',
@@ -432,7 +440,7 @@ async function buildToolHelpSnapshot(projectRoot?: string): Promise<ToolHelpSnap
     pythonEnvironmentFolderId: 'folder-id',
     conversations: [],
   }
-  const tools = [...createHotLongTermTools({ ...defaultContextManagementConfig, layeredEnabled: true }), ...createAgentTools(
+  const tools = [...parallelAgentTools(defaultAgentLimitsConfig.modelRequestsPerRound - 1), reportReader, workspaceReader, ...createHotLongTermTools({ ...defaultContextManagementConfig, layeredEnabled: true }), ...createAgentTools(
     sampleProject,
     true,
     // Show run_command in the help viewer: an enabled sample config with no
@@ -581,14 +589,21 @@ function requestCommandApproval(
     auditNote?: string
   },
   context: ApprovalContext,
+  signal?: AbortSignal,
 ): Promise<{ approved: boolean; timeoutSeconds: number }> {
-  if (!mainWindow || mainWindow.isDestroyed()) {
+  if (signal?.aborted || !mainWindow || mainWindow.isDestroyed()) {
     return Promise.resolve({ approved: false, timeoutSeconds: request.timeoutSeconds })
   }
   const targetWindow = mainWindow
   const requestId = randomUUID()
   return new Promise((resolve) => {
+    const cancel = (): void => {
+      pendingCommandApprovals.delete(requestId)
+      resolve({ approved: false, timeoutSeconds: request.timeoutSeconds })
+    }
+    signal?.addEventListener('abort', cancel, { once: true })
     pendingCommandApprovals.set(requestId, (response) => {
+      signal?.removeEventListener('abort', cancel)
       if (response.memory) {
         void applyApprovalMemory(request.command, response.memory, context)
           .catch((error) => log.warn('command.review.memory.failed', { requestId, error }))
@@ -777,17 +792,6 @@ async function developProject(
     ruleLayers.push({ level: 'project', rules: project.commandExecutionDefault.review.contentRules })
   }
   ruleLayers.push({ level: 'global', rules: appConfig.commandReviewGlobal.contentRules })
-  const commandRuntime: CommandExecutorRuntime | undefined = appConfig.developerMode
-    ? {
-        conversationId,
-        signal,
-        sessionModelName: modelConfig.modelName,
-        ruleLayers,
-        resolveAuditModel: async (configId) => resolveAuditModelTarget(appConfig, configId),
-        requestConfirmation: (request) => requestCommandApproval(request, { projectId, conversationId }),
-        recordDecision: (entry) => appendCommandReviewHistory({ ...entry, projectId, conversationId }),
-      }
-    : undefined
   if (conversation.modelConfigId && !isContextConfigValidForModel(contextConfig, modelConfig.modelMaxContext)) {
     return {
       project,
@@ -849,10 +853,38 @@ async function developProject(
     checkpoint.update(update)
     onProgress?.(update)
   }
+  const reviewers = commandExecution.review?.reviewers
+  const auditModel = reviewers?.auditModel && reviewers.auditModelConfigId
+    ? resolveAuditModelTarget(appConfig, reviewers.auditModelConfigId) : undefined
+  const { kernel, parallelAgents } = createProjectAgentRuntime({
+    taskId, runId, signal, project, conversationId, model: modelConfig, auditModel,
+    agentProfiles: appConfig.agentProfiles,
+    profileModels: new Map(appConfig.agentProfiles.flatMap(({ modelTargetId }) => {
+      const target = resolveConfiguredModelTarget(appConfig, modelTargetId)
+      return target ? [[target.id, target] as const] : []
+    })),
+    limits: agentLimits, contextConfig,
+    onEvent: async payload => { await journal.append(runId, payload) },
+  })
+  const agent = kernel.root
+  const { agentId } = agent
+  const commandRuntime: CommandExecutorRuntime | undefined = appConfig.developerMode
+    ? {
+        conversationId,
+        signal: agent.signal,
+        chargeAuditAttempt: agent.chargeAttempt,
+        reserveAuditTokens: agent.reserveTokens,
+        sessionModelName: modelConfig.modelName,
+        ruleLayers,
+        resolveAuditModel: async (configId) => configId === reviewers?.auditModelConfigId ? auditModel : undefined,
+        requestConfirmation: (request) => requestCommandApproval(request, { projectId, conversationId }, agent.signal),
+        recordDecision: (entry) => appendCommandReviewHistory({ ...entry, projectId, conversationId }),
+      }
+    : undefined
   let runStarted = false
   let runFinished = false
   try {
-    await journal.append(runId, { type: 'run-started', userMessageId, taskId, continuedFromRunId })
+    await journal.append(runId, { type: 'run-started', agentId, userMessageId, taskId, continuedFromRunId, tokenLimit: agentLimits.tokensPerRound })
     runStarted = true
     const roundId = runId
     const roundCount = conversation.agentMessages.filter((message) => message.role === 'user').length + 1
@@ -887,7 +919,7 @@ async function developProject(
     const mcpProvider = await createMcpToolProvider(
       appConfig.mcpServers,
       project.folders[0]?.path,
-      signal,
+      agent.signal,
       (server, error) => log.warn('mcp.connect.failed', {
         serverId: server.id,
         serverName: server.name,
@@ -913,7 +945,7 @@ async function developProject(
           conversationId,
           projectId,
           traceId,
-          signal,
+          agent, parallelAgents,
           latestUserMessageId: userMessageId,
           lastUsedModelId: conversation.lastUsedModelId,
           allowCustomStrategy,
@@ -925,11 +957,11 @@ async function developProject(
           enabledSkills,
           enabledKnowledgeBases,
           mcpProvider,
-          todoProvider: createTodoToolProvider(journal, runId, taskId),
-          dagProvider: createDagToolProvider(journal, runId, taskId),
+          todoProvider: createTodoToolProvider(journal, runId, taskId, agentId),
+          dagProvider: createDagToolProvider(journal, runId, taskId, agentId),
           onRunEvent: async (payload) => {
             await checkpoint.flush()
-            await journal.append(runId, payload)
+            await journal.append(runId, { ...payload, agentId })
           },
           onCheckpoint: (messages, modelId) => checkpoint.saveContext(messages, modelId),
           hotLongTermContent: conversation.hotLongTermContent ?? '',
@@ -947,6 +979,12 @@ async function developProject(
         },
         appConfig.networkAccessEnabled,
       )
+      kernel.finish(agentId, result.error ? 'failed' : 'completed')
+      const state = agent.snapshot().state
+      if (state === 'cancelled') result = { ...result, stopped: true, error: undefined }
+      if (state === 'timeout' || state === 'budget_exhausted') {
+        result = { ...result, stopped: false, error: agent.signal.reason.message }
+      }
     } finally {
       // Resource cleanup must not prevent persisting the turn or releasing the UI.
       if (mcpProvider.close) {
@@ -974,8 +1012,8 @@ async function developProject(
       runId, taskId, continuedFromRunId,
       startedAt,
       endedAt: Date.now(),
-      result: result.stopped ? 'stopped' : result.error ? (/timed out|timeout/i.test(result.error) ? 'timeout' : 'other') : 'normal',
-      error: result.stopped ? undefined : result.error,
+      ...turnOutcome(result.stopped, result.error),
+      tokenUsage: turnTokenUsage(journal.all(), runId),
     }
     const finalSnapshot = {
       version: 1 as const, runId, userMessageId, updatedAt: turn.endedAt!, revision: 0,
@@ -986,7 +1024,7 @@ async function developProject(
     await checkpoint.close()
     project = await finishConversationRun(projectId, conversationId, finalSnapshot, turn)
     runFinished = true
-    await journal.append(runId, { type: 'run-finished', status: result.stopped ? 'stopped' : result.error ? 'failed' : 'normal', error: result.error })
+    await journal.append(runId, { type: 'run-finished', agentId, status: result.stopped ? 'stopped' : result.error ? 'failed' : 'normal', error: result.error })
     runFinished = true
     await removeRunSnapshot(checkpointPath).catch((error) => log.warn('conversation.checkpoint.cleanup-failed', error))
     for (const message of snapshotMessages(finalSnapshot)) {
@@ -1018,16 +1056,17 @@ async function developProject(
   } catch (error) {
     // A notification failure after persistence must not rewrite a completed run.
     if (!runFinished) {
-      const message = error instanceof Error ? error.message : 'Development failed'
+      const message = error instanceof Error && error.message ? error.message : 'Development failed'
       if (runStarted) {
-        await journal.append(runId, { type: 'run-finished', status: signal?.aborted ? 'stopped' : 'failed', error: message })
+        await journal.append(runId, { type: 'run-finished', agentId, status: signal?.aborted ? 'stopped' : 'failed', error: message })
           .catch((journalError) => log.error('task-run.finish.write-failed', journalError))
       }
       try {
         await checkpoint.close().catch((checkpointError) => log.error('conversation.checkpoint.failed', checkpointError))
         project = await finishConversationRun(projectId, conversationId, checkpoint.current(), {
           runId, taskId, continuedFromRunId, startedAt, endedAt: Date.now(),
-          result: signal?.aborted ? 'stopped' : 'other', error: message,
+          ...turnOutcome(signal?.aborted, message),
+          tokenUsage: turnTokenUsage(journal.all(), runId),
         }, true)
         onProjectUpdated?.(project)
       } catch (persistError) {
@@ -1035,6 +1074,8 @@ async function developProject(
       }
     }
     throw error
+  } finally {
+    kernel.finish(agentId, 'failed')
   }
 }
 
@@ -1234,11 +1275,12 @@ async function initializeContextDebugContext(
     project.knowledgeBaseSelection,
     conversation.knowledgeBaseSelection,
   ))
+  const limits = conversation.agentLimits ?? project.agentLimitsDefault ?? appConfig.agentLimitsGlobal
   const { managed, snapshot } = await buildAgentContext(project, modelConfig, contextConfig, history, appConfig.networkAccessEnabled, {
     allow: appConfig.developerMode && conversation.contextConfigOverride !== null,
     roundId: initializationRoundId,
     roundCount: initializationRoundCount,
-  }, enabledSkills, enabledKnowledgeBases, conversation.hotLongTermContent ?? '')
+  }, enabledSkills, enabledKnowledgeBases, conversation.hotLongTermContent ?? '', parallelAgentTools(limits.modelRequestsPerRound - 1))
   if (!snapshot) throw new Error('Context worker did not return a snapshot')
   rememberInitializedSnapshot(
     projectId,
@@ -1332,6 +1374,13 @@ app.whenReady().then(async () => {
   ipcMain.handle('updates:check', () => checkForUpdates(app.getVersion()))
   ipcMain.handle('updates:open-latest-release-page', () => shell.openExternal(latestReleasePageUrl))
   ipcMain.handle('performance:get-status', () => getPerformanceTraceStatus())
+  ipcMain.handle('analytics:turn', async (_event, projectId: string, conversationId: string, runId: string) => {
+    const project = await getProject(projectId, conversationId)
+    const conversation = project.conversations.find(item => item.id === conversationId)
+    if (!runId || !conversation?.messages.some(message => message.role === 'user' && message.turn?.runId === runId)) return undefined
+    const journal = await TaskRunJournal.open(taskRunJournalPath(project.id, conversation.id))
+    return turnDiagnostics(journal.all(), runId)
+  })
   ipcMain.handle('analytics:usage', (_event, query?: UsageAnalyticsQuery) => getUsageAnalytics(query))
   ipcMain.handle('analytics:performance', (_event, query?: PerformanceAnalyticsQuery) => getPerformanceAnalytics(query))
   ipcMain.handle('performance:list-files', () => listPerformanceTraceFiles())
@@ -1408,6 +1457,7 @@ app.whenReady().then(async () => {
   })
   ipcMain.handle('projects:get', () => getProjectsForRenderer())
   registerMessageNavigation({ getMainWindow: () => mainWindow, getEntries: getConversationNavigation, loadRenderer, icon: getAppIconPath() })
+  registerParallelAgentsWindow({ getMainWindow: () => mainWindow, loadRenderer, icon: getAppIconPath() })
   registerCodeReadingWindow({
     getMainWindow: () => mainWindow,
     getSnapshot: async ({ projectId, conversationId, messageId, sourceLink }) =>

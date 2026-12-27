@@ -10,6 +10,17 @@ describe('Agent limits', () => {
     expect(normalizeAgentLimitsConfig()).toEqual(defaultAgentLimitsConfig)
   })
 
+  it('persists explicit shared token limits and rejects unsafe caps', () => {
+    for (const tokensPerRound of [0, 150_000]) {
+      const config = normalizeAgentLimitsConfig({ tokensPerRound })
+      expect(config.tokensPerRound).toBe(tokensPerRound)
+      expect(isValidAgentLimitsConfig(config)).toBe(true)
+    }
+    for (const tokensPerRound of [-1, 2.3, Infinity, NaN]) {
+      expect(isValidAgentLimitsConfig(normalizeAgentLimitsConfig({ tokensPerRound }))).toBe(false)
+    }
+  })
+
   it('normalizes integer values and rejects unsafe limits', () => {
     expect(normalizeAgentLimitsConfig({
       modelRequestsPerRound: 6.8,

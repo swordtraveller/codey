@@ -1,7 +1,22 @@
 import { describe, expect, it } from 'vitest'
 import { aggregateUsageEvents } from './usage-analytics'
-import { buildUsageCalendar, calendarRange, localDateKey, parseLocalDate } from './usage-calendar'
+import { buildUsageCalendar, calendarRange, formatDailyTokenTotal, localDateKey, parseLocalDate } from './usage-calendar'
 import type { TaskRunEvent } from './task-run'
+
+describe('formatDailyTokenTotal', () => {
+  it('leaves missing and small totals unchanged', () => {
+    expect(formatDailyTokenTotal(null)).toBe('—')
+    expect(formatDailyTokenTotal(0)).toBe('0')
+    expect(formatDailyTokenTotal(999)).toBe('999')
+  })
+  it.each([
+    [1_000, '1K'], [999_994, '999.99K'], [999_995, '1M'],
+    [586_087_798, '586.09M'], [1_200_000_000, '1.2B'], [1_000_000_000_000, '1T'],
+    [1_000_000_000_000_000, '1000T'], [1_234_560_000_000_000, '1234.56T']
+  ] as const)('keeps the exact total and appends the rounded value for %i', (value, compact) => {
+    expect(formatDailyTokenTotal(value)).toBe(`${value.toLocaleString()}≈${compact}`)
+  })
+})
 
 const now = new Date(2026, 9, 16, 12)
 function event(date: string, usage?: { source: 'provider'; inputTokens?: number; outputTokens?: number; totalTokens?: number }): Extract<TaskRunEvent, { type: 'model-call' }> {

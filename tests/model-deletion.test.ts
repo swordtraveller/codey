@@ -5,6 +5,19 @@ import { auditReview, modelDeletionConfig, modelDeletionProject } from './model-
 const context = (maxInputTokens: number) => ({ ...modelDeletionConfig().contextManagement, maxInputTokens })
 
 describe('model deletion dependencies', () => {
+  it('repairs a saved Agent model binding on deletion and exposes the role in impact', () => {
+    const before = modelDeletionConfig()
+    before.activeModelConfigId = null
+    before.agentProfiles = [{ id: 'reviewer', name: 'Reviewer', instructions: 'Review source.', tools: ['file_read'], mode: 'read-only', modelTargetId: 'a-large' }]
+    const after = deleteModelEntities(before, { kind: 'provider', id: 'a' })
+    expect(modelDeletionImpact(before, after, [])).toMatchObject({ removedIds: ['a-large', 'single'] })
+    expect(invalidModelReferences(after, [])).toEqual([expect.objectContaining({ kind: 'agent', agentName: 'Reviewer', key: modelReferenceKey('agent', 'reviewer') })])
+    const repaired = reconcileModelReferences(after, [], { [modelReferenceKey('agent', 'reviewer')]: 'b-large' })
+    expect(repaired.config.agentProfiles[0].modelTargetId).toBe('b-large')
+    const cleared = reconcileModelReferences(after, [], { [modelReferenceKey('agent', 'reviewer')]: null })
+    expect(cleared.config.agentProfiles[0]).not.toHaveProperty('modelTargetId')
+  })
+
   it('cascades providers without deleting shared definitions and keeps remaining failover order', () => {
     const before = modelDeletionConfig()
     const after = deleteModelEntities(before, { kind: 'provider', id: 'a' })

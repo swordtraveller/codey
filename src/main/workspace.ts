@@ -1,4 +1,5 @@
 import { applyRunSnapshot, interruptedRunMessage, readRunSnapshot, removeRunSnapshot, type RunSnapshot } from './run-checkpoint'
+import { turnTokenUsage } from '../shared/conversation-turn'
 import { TaskRunJournal } from './task-run-journal'
 import { reconcileModelReferences, type ModelReferenceReplacements } from '../shared/model-deletion'
 import { getConfigPath, normalizeConfig, readConfig, serializeConfig } from './config'
@@ -414,7 +415,10 @@ async function recoverInterruptedConversation(projectId: string, conversation: C
       const matching = snapshot && snapshot.runId === previous.runId && snapshot.userMessageId === message.id ? snapshot : undefined
       const lastRecordedAt = Math.max(previous.startedAt, matching?.updatedAt ?? 0,
         ...events.map((event) => Date.parse(event.at)).filter(Number.isFinite))
-      const turn: ConversationTurnRecord = { ...previous, result: 'other', endedAt: lastRecordedAt, error: interruptedRunMessage }
+      const turn: ConversationTurnRecord = {
+        ...previous, result: 'other', endedAt: lastRecordedAt, error: interruptedRunMessage,
+        tokenUsage: previous.runId ? turnTokenUsage(events, previous.runId) : undefined,
+      }
       if (matching) applyRunSnapshot(conversation, matching, turn, true)
       else message.turn = turn
     }

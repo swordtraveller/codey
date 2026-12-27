@@ -50,10 +50,10 @@ export function ModelDeletionDialog(props: ModelDeletionDialogProps): React.JSX.
               <p>{t('modelReferenceClearHint')}</p>
               <div className="settings-change-list">
                 {references.map(ref => {
-                  const scope = ref.projectName
+                  const scope = ref.kind === 'agent' ? `${t('agentProfiles')} / ${ref.agentName}` : ref.projectName
                     ? [ref.projectName, ref.conversationTitle].filter(Boolean).join(' / ')
                     : t('modelReferenceGlobal')
-                  const label = `${scope} · ${t(ref.kind === 'audit' ? 'modelReferenceAudit' : 'modelReferenceModel')}`
+                  const label = `${scope} · ${t(ref.kind === 'audit' ? 'modelReferenceAudit' : ref.kind === 'agent' ? 'modelReferenceAgent' : 'modelReferenceModel')}`
                   return <Field key={ref.key} label={label}>
                     <Select aria-label={label} value={props.referenceChoices[ref.key] ?? ''}
                       onChange={(_, data) => props.onReferenceChoice(ref.key, data.value || null)}>{options}</Select>

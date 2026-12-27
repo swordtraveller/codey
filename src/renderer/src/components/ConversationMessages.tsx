@@ -1,6 +1,7 @@
 import { Button } from '@fluentui/react-components'
 import { Component, memo, useCallback, useEffect, useMemo, useState, useSyncExternalStore, type ErrorInfo, type ReactNode, type RefObject } from 'react'
 import { useTranslation } from 'react-i18next'
+import type { TurnDiagnostics } from '../../../shared/turn-diagnostics'
 import type { TranslationResult } from '../../../shared/translation'
 import type {
   AssistantMessageBlock,
@@ -12,6 +13,7 @@ import type {
 import { getDevelopmentProgress, subscribeDevelopmentProgress } from '../development-progress-store'
 import { ConversationHistory } from '../ConversationHistory'
 import { conversationHistoryRows, conversationLiveRows, mergeConversationRows, type ConversationRenderRow } from '../conversation-render-rows'
+import { formatTurnStatus } from '../turn-status'
 import type { ConversationTurn } from '../hooks/useConversationRuntime'
 import { CodeReadMarkdown } from './CodeReadMarkdown'
 import { LazyDetails } from './LazyDetails'
@@ -68,9 +70,10 @@ function formatMessageTime(createdAt: string | undefined): string {
  *  (timestamp + role), payload verbatim — no markdown nesting conflicts. */
 function formatTurnForCopy(
   userMessage: ChatMessage,
-  turn: ConversationTurn,
+  turn: ConversationTurnRecord,
   messages: ChatMessage[],
   t: (key: string, options?: Record<string, unknown>) => string,
+  diagnostics?: TurnDiagnostics,
 ): string {
   const startedIndex = messages.findIndex((message) => message.id === userMessage.id)
   const turnMessages: ChatMessage[] = []
@@ -81,20 +84,13 @@ function formatTurnForCopy(
       turnMessages.push(message)
     }
   }
-  const durationLabel = t('duration', {
-    hours: Math.floor(Math.max(0, (turn.endedAt ?? turn.startedAt) - turn.startedAt) / 3_600_000),
-    minutes: Math.floor(Math.max(0, (turn.endedAt ?? turn.startedAt) - turn.startedAt) / 60_000) % 60,
-  })
-  const resultLabel = turn.result === 'stopped'
-    ? t('stopped')
-    : turn.result === 'normal'
-      ? t('normal')
-      : turn.result === 'timeout'
-        ? t('timeout')
-        : t('otherError', { error: turn.error ?? 'Unknown' })
+  const { duration, result, exactUsage, errorDetails } = formatTurnStatus(turn, t)
   const lines: string[] = [
-    `# turn.duration: ${durationLabel}`,
-    `# turn.result: ${resultLabel}`,
+    `# turn.tokens: ${exactUsage}`,
+    `# turn.duration: ${duration}`,
+    `# turn.result: ${result}`,
+    ...(diagnostics?.header ?? []),
+    ...(errorDetails ? [`# turn.error: ${errorDetails}`] : []),
     '',
     `# ${formatMessageTime(userMessage.createdAt)} [user]`,
     userMessage.content || '',
@@ -111,6 +107,8 @@ function formatTurnForCopy(
       lines.push(`[${attachment.name} (${attachment.mediaType})]`)
     }
   }
+  // Providers may reuse a tool ID across requests. Match in journal order.
+  const rootTools = diagnostics?.rootTools.slice() ?? []
   for (const message of turnMessages) {
     if (message.compression) continue
     if (message.modelRequest) {
@@ -128,13 +126,17 @@ function formatTurnForCopy(
       if (block.type === 'function_call') {
         toolIndex += 1
         const toolLabel = toolCalls.length > 1 ? ` #${toolIndex}` : ''
-        lines.push('', `# ${formatMessageTime(message.createdAt)} [tool] ${block.name}${toolLabel}`, t('copyTurnToolParameters'), block.parameters)
+        const index = rootTools.findIndex(tool => tool.id === block.id)
+        const at = index >= 0 ? rootTools.splice(index, 1)[0].at : undefined
+        lines.push('', `# ${at ?? (diagnostics ? 'unknown' : formatMessageTime(message.createdAt))} [tool] ${block.name}${toolLabel}`, t('copyTurnToolParameters'), block.parameters)
         if (block.result !== undefined) {
           lines.push(block.resultError ? t('copyTurnToolError') : t('copyTurnToolResultLabel'), block.result)
         }
       }
     }
   }
+  if (diagnostics?.timeline.length) lines.push('', '# turn.timeline', ...diagnostics.timeline)
+  if (diagnostics?.reports.length) lines.push('', ...diagnostics.reports)
   return lines.join('\n')
 }
 
@@ -155,29 +157,21 @@ function ConversationStopwatch({ turn }: { turn: ConversationTurnRecord }): Reac
     return () => window.clearInterval(timer)
   }, [turn.result])
 
-  const totalMinutes = Math.floor(Math.max(0, (turn.endedAt ?? now) - turn.startedAt) / 60000)
-  const duration = t('duration', {
-    hours: Math.floor(totalMinutes / 60),
-    minutes: totalMinutes % 60,
-  })
-  const result = turn.result === 'processing'
-    ? ''
-    : turn.result === 'stopped'
-      ? t('stopped')
-      : turn.result === 'normal'
-        ? t('normal')
-        : turn.result === 'timeout'
-          ? t('timeout')
-          : t('otherError', { error: turn.error ?? 'Unknown' })
+  if (turn.result === 'processing') {
+    const totalMinutes = Math.floor(Math.max(0, now - turn.startedAt) / 60000)
+    const duration = t('duration', { hours: Math.floor(totalMinutes / 60), minutes: totalMinutes % 60 })
+    return <p className="turn-stopwatch">{t('processing', { duration })}</p>
+  }
 
-  return (
-    <p className="turn-stopwatch">
-      {turn.result === 'processing'
-        ? t('processing', { duration })
-        : t('completed', { duration, result })}
-    </p>
-  )
+  const { summary, exactUsage, errorDetails } = formatTurnStatus(turn, t)
+  const label = <span title={exactUsage}>{summary}</span>
+  return errorDetails ? (
+    <LazyDetails className="turn-stopwatch" stateKey="turn-error" summary={label}>
+      {() => <pre>{errorDetails}</pre>}
+    </LazyDetails>
+  ) : <p className="turn-stopwatch">{label}</p>
 }
+
 function CompressionMessage({ compression }: { compression: ContextCompressionNotice }): React.JSX.Element {
   const { t } = useTranslation()
 
@@ -366,10 +360,12 @@ function FunctionCallMessage({
   block,
   projectId,
   conversationId,
+  runId,
 }: {
   block: Extract<AssistantMessageBlock, { type: 'function_call' }>
   projectId?: string
   conversationId?: string
+  runId?: string
 }): React.JSX.Element {
   const { t } = useTranslation()
   const [previewError, setPreviewError] = useState('')
@@ -387,7 +383,7 @@ function FunctionCallMessage({
     }
   }
 
-  const specialized = renderSpecializedToolCard(block)
+  const specialized = renderSpecializedToolCard(block, runId)
   if (specialized) return specialized
 
   return (
@@ -509,8 +505,14 @@ const ConversationMessage = memo(function ConversationMessage({
                   appearance="subtle"
                   size="small"
                   aria-label={t('copyTurn')}
-                  title={t('copyTurn')}
-                  onClick={() => copyText(formatTurnForCopy(message, messageTurn as ConversationTurn, messages, t))}
+                  title={t('copyTurnHint')}
+                  onClick={async () => {
+                    const diagnostics = messageTurn.runId
+                      ? await window.codey.getTurnDiagnostics(projectId, conversationId, messageTurn.runId)
+                        .catch(error => { console.warn('Turn diagnostics unavailable', error); return undefined })
+                      : undefined
+                    copyText(formatTurnForCopy(message, messageTurn, messages, t, diagnostics))
+                  }}
                 >
                   {t('copyTurn')}
                 </Button>
@@ -578,6 +580,12 @@ export const ConversationMessages = memo(function ConversationMessages({
   const historyRows = useMemo(() => conversationHistoryRows(messages), [messages])
   const rows = useMemo(() => mergeConversationRows(historyRows, conversationLiveRows(progress, messages)), [historyRows, progress, messages])
   const latestPlanId = useMemo(() => latestPlanCardId(rows), [rows])
+  const liveRunId = useMemo(() => {
+    for (let index = messages.length - 1; index >= 0; index--) {
+      if (messages[index].role === 'user') return messages[index].turn?.runId
+    }
+    return undefined
+  }, [messages])
   const createdAt = conversationTurn ? new Date(conversationTurn.startedAt).toISOString() : undefined
   return (
     <PlanCardsProvider latestId={latestPlanId}>
@@ -606,7 +614,7 @@ export const ConversationMessages = memo(function ConversationMessages({
             onContinue={onContinue}
           />
         ) : (
-          <LiveConversationRow row={row} projectId={projectId} conversationId={conversationId} createdAt={createdAt} />
+          <LiveConversationRow row={row} projectId={projectId} conversationId={conversationId} createdAt={createdAt} runId={liveRunId} />
         )}
       />
     </PlanCardsProvider>
@@ -625,12 +633,13 @@ function LiveAssistantContent({ content, createdAt }: { content: string; created
 }
 
 function LiveFunctionCallMessage({
-  block,
+  block, runId,
 }: {
   block: Extract<AssistantMessageBlock, { type: 'function_call' }>
+  runId?: string
 }): React.JSX.Element {
   const { t } = useTranslation()
-  const specialized = renderSpecializedToolCard(block)
+  const specialized = renderSpecializedToolCard(block, runId)
   if (specialized) return specialized
   return (
     <LazyDetails className="function-call" summary={block.name}>
@@ -642,10 +651,11 @@ function LiveFunctionCallMessage({
   )
 }
 
-const LiveConversationRow = memo(function LiveConversationRow({ row, projectId, conversationId, createdAt }: {
+const LiveConversationRow = memo(function LiveConversationRow({ row, projectId, conversationId, createdAt, runId }: {
   row: Exclude<ConversationRenderRow, { kind: 'message' }>
   projectId: string
   conversationId: string
+  runId?: string
   createdAt?: string
 }): React.JSX.Element {
   if (row.kind === 'stream') {
@@ -653,7 +663,7 @@ const LiveConversationRow = memo(function LiveConversationRow({ row, projectId, 
       <div className="message assistant live-response">
         {row.block.type === 'content'
           ? <LiveAssistantContent content={row.block.content} createdAt={createdAt} />
-          : <LiveFunctionCallMessage block={row.block} />}
+          : <LiveFunctionCallMessage block={row.block} runId={runId} />}
       </div>
     )
   }
@@ -667,11 +677,11 @@ const LiveConversationRow = memo(function LiveConversationRow({ row, projectId, 
       ) : item.block.type === 'content' ? (
         <MemoAssistantContent content={item.block.content} createdAt={createdAt} />
       ) : (
-        <MemoFunctionCallMessage block={item.block} projectId={projectId} conversationId={conversationId} />
+        <MemoFunctionCallMessage block={item.block} projectId={projectId} conversationId={conversationId} runId={runId} />
       )}
     </div>
   )
 }, (previous, next) => previous.projectId === next.projectId && previous.conversationId === next.conversationId &&
-  previous.createdAt === next.createdAt && previous.row.id === next.row.id &&
+  previous.runId === next.runId && previous.createdAt === next.createdAt && previous.row.id === next.row.id &&
   (previous.row.kind === 'live' && next.row.kind === 'live' ? previous.row.item === next.row.item :
     previous.row.kind === 'stream' && next.row.kind === 'stream' && previous.row.block === next.row.block))

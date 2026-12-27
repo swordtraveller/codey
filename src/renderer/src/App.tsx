@@ -1,5 +1,7 @@
+import { isValidAgentProfiles } from '../../shared/agent-profile'
 import { modelReadinessIssue } from '../../shared/model-readiness'
 import type { MessageNavigationTarget } from '../../shared/message-navigation'
+import { turnOutcome } from '../../shared/conversation-turn'
 import { conversationReadState } from '../../shared/conversation-read-state'
 import {
   Button,
@@ -1303,14 +1305,7 @@ export function App(): React.JSX.Element {
           if (updatedUserMessage?.id) updateTurnUserMessage(conversationKey, updatedUserMessage.id)
           replaceProject(result.project)
         }
-        finishTurn(conversationKey, {
-          result: result.stopped
-            ? 'stopped'
-            : result.error
-              ? /timed out/i.test(result.error) ? 'timeout' : 'other'
-              : 'normal',
-          error: result.stopped ? undefined : result.error,
-        })
+        finishTurn(conversationKey, turnOutcome(result.stopped, result.error))
         if (result.error && conversationKey === activeConversationKeyRef.current) {
           const files = result.writtenFiles.length
             ? t('filesWritten', { count: result.writtenFiles.length })
@@ -1416,8 +1411,9 @@ export function App(): React.JSX.Element {
   const invalidAppContextConfig = !isValidContextConfig(configDraft.contextManagement)
   const invalidGlobalCommandReview = !validateCommandReviewConfig(configDraft.commandReviewGlobal)
   const invalidGlobalAgentLimits = !isValidAgentLimits(configDraft.agentLimitsGlobal)
+  const invalidAgentProfiles = !isValidAgentProfiles(configDraft.agentProfiles) || configDraft.agentProfiles.some(profile => profile.modelTargetId && !resolveModelTarget(configDraft, profile.modelTargetId))
   const invalidGlobalCommandExecution = !isValidCommandExecutionDraft(configDraft.commandExecutionGlobal)
-  const settingsSaveDisabled = invalidModelConfig || invalidAppContextConfig || invalidGlobalCommandReview || invalidGlobalAgentLimits || invalidGlobalCommandExecution || interactionLocked
+  const settingsSaveDisabled = invalidAgentProfiles || invalidModelConfig || invalidAppContextConfig || invalidGlobalCommandReview || invalidGlobalAgentLimits || invalidGlobalCommandExecution || interactionLocked
     || modelSettingsPanelProps.definitions.capabilitiesBusy || modelSettingsPanelProps.models.comboBusy
 
   return (
@@ -1974,6 +1970,10 @@ export function App(): React.JSX.Element {
                   interactionLocked={interactionLocked}
                   sortedModelGroups={sortedConfigDraftModelGroups}
                   sortedModels={sortedConfigDraftModels}
+                  modelTargets={[
+                    ...sortedConfigDraftModelGroups.map(group => ({ id: group.id, label: t('modelGroupOption', { name: group.name || t('unnamedModelGroup') }) })),
+                    ...sortedConfigDraftModels.map(model => ({ id: model.id, label: model.name || t('unnamedModel') })),
+                  ]}
                   flatModelConfigs={flatDraftModelConfigs}
                   onOpenSyntaxHelp={openCommandRulesHelp}
                   shellDetection={shellDetection}
