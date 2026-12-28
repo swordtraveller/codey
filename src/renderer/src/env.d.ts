@@ -1,3 +1,4 @@
+import type { PracticeEvent, PracticeMode } from '../../shared/control-practice'
 import type { ObservationStatus, WindowChoice } from '../../shared/observation'
 import type { UsageAnalytics, UsageAnalyticsQuery } from '../../shared/usage-analytics'
 import type { MessageNavigationEntry, MessageNavigationTarget } from '../../shared/message-navigation'
@@ -183,6 +184,12 @@ declare global {
         continueFromMessageId?: string,
         observationId?: string,
       ): Promise<DevelopmentResult>
+      authorizePractice(projectId: string, conversationId: string, mode: PracticeMode): Promise<string>
+      readyPractice(id: string): Promise<void>
+      acknowledgePractice(id: string, sequence: number, verified: boolean): Promise<void>
+      stopPractice(id: string, interrupted: boolean): Promise<void>
+      detachPractice(id: string): Promise<void>
+      onPracticeEvent(listener: (event: PracticeEvent) => void): () => void
       windowObservationSupported: boolean
       listObservationWindows(): Promise<WindowChoice[]>
       authorizeObservation(projectId: string, conversationId: string, choice: string, replaceId?: string): Promise<string>

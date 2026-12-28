@@ -1,3 +1,4 @@
+import type { PracticeEvent, PracticeMode } from '../shared/control-practice'
 import type { ObservationStatus } from '../shared/observation'
 import type { UsageAnalytics, UsageAnalyticsQuery } from '../shared/usage-analytics'
 import type { MessageNavigationEntry, MessageNavigationTarget } from '../shared/message-navigation'
@@ -236,6 +237,17 @@ contextBridge.exposeInMainWorld(
       ipcRenderer.invoke('conversations:set-read-state', projectId, conversationId, lastReadMessageId, lastReadAt),
     develop: (projectId: string, conversationId: string, content: string, images: ImageAttachment[] = [], attachments: MediaAttachment[] = [], traceId?: string, continueFromMessageId?: string, observationId?: string) =>
       ipcRenderer.invoke('development:send', projectId, conversationId, content, images, attachments, traceId, continueFromMessageId, observationId),
+    authorizePractice: (projectId: string, conversationId: string, mode: PracticeMode) =>
+      ipcRenderer.invoke('practice:authorize', projectId, conversationId, mode),
+    readyPractice: (id: string) => ipcRenderer.invoke('practice:ready', id),
+    acknowledgePractice: (id: string, sequence: number, verified: boolean) => ipcRenderer.invoke('practice:ack', id, sequence, verified),
+    stopPractice: (id: string, interrupted: boolean) => ipcRenderer.invoke('practice:stop', id, interrupted),
+    detachPractice: (id: string) => ipcRenderer.invoke('practice:detach', id),
+    onPracticeEvent: (listener: (event: PracticeEvent) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, data: PracticeEvent) => listener(data)
+      ipcRenderer.on('practice:event', handler)
+      return () => ipcRenderer.removeListener('practice:event', handler)
+    },
     windowObservationSupported: process.platform === 'win32',
     listObservationWindows: () => ipcRenderer.invoke('observation:list'),
     authorizeObservation: (projectId: string, conversationId: string, choice: string, replaceId?: string) =>

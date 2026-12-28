@@ -4,6 +4,8 @@ import { fileURLToPath } from 'node:url'
 const project = fileURLToPath(new URL('../', import.meta.url))
 // Keep this list focused on user flows. The full suite remains available via pnpm test.
 const suites = [
+  'src/main/computer-use-coordinator.test.ts',
+  'src/main/control-practice.test.ts',
   'tests/workspace.test.ts',
   'tests/workspace-immediate.test.ts',
   'tests/workspace-pagination.test.ts',
@@ -31,6 +33,7 @@ const suites = [
 const steps = [
   ['Renderer fixture typecheck', ['node_modules/typescript/bin/tsc', '-p', 'tests/renderer/tsconfig.json', '--pretty', 'false']],
   ['Main-process regressions', ['node_modules/vitest/vitest.mjs', 'run', ...suites]],
+  ['Isolated control practice in Chromium', ['scripts/test-control-practice.mjs']],
   ['Analytics in Chromium', ['scripts/test-analytics.mjs']],
   ['Settings in Chromium', ['scripts/test-settings.mjs']],
   ['Conversation rendering in Chromium', ['scripts/test-conversation-rendering.mjs']],

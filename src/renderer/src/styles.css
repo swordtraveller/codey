@@ -1240,6 +1240,16 @@ h1 {
   white-space: nowrap;
 }
 
+.practice-pad {
+  box-sizing: border-box;
+  width: 100%;
+  resize: none;
+  border: 1px solid #999;
+  border-radius: 4px;
+  padding: 8px;
+  font: 15px/1.35 monospace;
+}
+
 .observation-select {
   width: 100%;
   min-width: 0;

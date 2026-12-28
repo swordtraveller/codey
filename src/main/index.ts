@@ -14,7 +14,7 @@ import { registerParallelAgentsWindow } from './parallel-agents-window'
 import { registerExternalLinkNavigation } from './external-link-navigation'
 import { captureCodeReadSnapshots, getCodeReadSnapshot } from './code-reading'
 import { getConversationNavigation } from './workspace'
-import { app, BrowserWindow, dialog, ipcMain, Menu, net, powerSaveBlocker, shell, type Display, type NativeImage, type WebContents } from 'electron'
+import { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, net, powerSaveBlocker, shell, type Display, type NativeImage, type WebContents } from 'electron'
 import { performance } from 'node:perf_hooks'
 import { join } from 'node:path'
 import type {
@@ -97,6 +97,8 @@ import { log } from './logger'
 import { BridgeHandoverService } from './bridge'
 import { getFrontendServer, onFrontendServerEnded, stopAllFrontendServers } from './frontend-runtime'
 import { ObservationUnavailableError, WindowObserver, type Observe } from './window-observer'
+import { ControlPractice } from './control-practice'
+import type { PracticeMode } from '../shared/control-practice'
 import { windowsObservation } from './windows-observation'
 import { captureDisplay, copyImageToClipboard, createImageAttachment, cropScreenshot } from './screenshot'
 import { closeAllPreviewWindows, closePreviewWindow, openPreviewWindow } from './preview-window'
@@ -198,6 +200,17 @@ const pendingScreenshots = new Map<string, PendingScreenshot>()
 onFrontendServerEnded(closePreviewWindow)
 let mainWindow: BrowserWindow | null = null
 const observer = new WindowObserver(windowsObservation)
+const practiceShortcut = 'Control+Alt+F8'
+const practice = new ControlPractice({
+  focused: () => Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isFocused() && !mainWindow.isMinimized()),
+  send: event => {
+    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+      mainWindow.webContents.send('practice:event', event)
+    }
+  },
+  registerStop: stop => globalShortcut.register(practiceShortcut, stop),
+  unregisterStop: () => globalShortcut.unregister(practiceShortcut),
+})
 
 function requireMainFrame(event: Electron.IpcMainInvokeEvent): void {
   if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents ||
@@ -296,14 +309,14 @@ let modelConfigurationSaving = false
 
 function ensureIdle(projectId: string, conversationId: string): void {
   if (modelConfigurationSaving) throw new Error('Model configuration is being saved')
-  if (getConversationState(projectId, conversationId) !== 'idle') {
+  if (practice.active(conversationKey(projectId, conversationId)) || getConversationState(projectId, conversationId) !== 'idle') {
     throw new Error('The conversation must be idle')
   }
 }
 
 function ensureAllIdle(): void {
   if (modelConfigurationSaving) throw new Error('Model configuration is being saved')
-  if ([...conversationStates.values()].some((state) => state !== 'idle')) {
+  if (practice.active() || [...conversationStates.values()].some((state) => state !== 'idle')) {
     throw new Error('Context settings cannot be changed during a conversation round or debug operation')
   }
 }
@@ -311,7 +324,7 @@ function ensureAllIdle(): void {
 function ensureProjectIdle(projectId: string): void {
   if (modelConfigurationSaving) throw new Error('Model configuration is being saved')
   const busy = [...conversationStates.entries()].some(([key, state]) => key.startsWith(`${projectId}:`) && state !== 'idle')
-  if (busy) throw new Error('The project must be idle')
+  if (busy || practice.activeInProject(projectId)) throw new Error('The project must be idle')
 }
 
 
@@ -1098,7 +1111,7 @@ async function developProject(
 async function processBridgeMessage(message: import('../shared/bridge').HandoverUserMessage): Promise<boolean> {
   if (modelConfigurationSaving || getConversationState(message.projectId, message.conversationId) !== 'idle') return false
   const key = conversationKey(message.projectId, message.conversationId)
-  if (observer.active(key)) return false
+  if (practice.active(key) || observer.active(key)) return false
   const controller = new AbortController()
   const publishProject = (project: Project): void => {
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('project:updated', projectForRenderer(project))
@@ -1169,16 +1182,21 @@ function createMainWindow(): void {
   })
   registerExternalLinkNavigation(window.webContents)
   mainWindow = window
+  const revokeWindowAccess = (): void => {
+    observer.revoke()
+    practice.detach()
+  }
+  window.on('blur', () => practice.interrupt())
   window.webContents.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => {
-    if (mainFrame && !inPlace) observer.revoke()
+    if (mainFrame && !inPlace) revokeWindowAccess()
   })
-  window.webContents.on('render-process-gone', () => observer.revoke())
+  window.webContents.on('render-process-gone', revokeWindowAccess)
   notificationManager.setMainWindow(window)
   const webContentsId = window.webContents.id
   window.on('closed', () => {
     developmentProgressSubscriptions.delete(webContentsId)
     if (mainWindow === window) {
-      observer.revoke()
+      revokeWindowAccess()
       mainWindow = null
     }
     for (const debugWindow of contextDebugWindows.values()) debugWindow.close()
@@ -1701,13 +1719,35 @@ app.whenReady().then(async () => {
     ensureIdle(projectId, conversationId)
     return setConversationArchived(projectId, conversationId, archived).then(projectForRenderer)
   })
+  ipcMain.handle('practice:authorize', (event, projectId: string, conversationId: string, mode: PracticeMode) => {
+    requireMainFrame(event)
+    if (process.platform !== 'win32' || observer.authorized || !projectId || !conversationId) throw new Error('Practice unavailable')
+    ensureIdle(projectId, conversationId)
+    return practice.authorize(conversationKey(projectId, conversationId), String(event.sender.id), mode)
+  })
+  ipcMain.handle('practice:ready', (event, id: string) => {
+    requireMainFrame(event)
+    void practice.ready(id, String(event.sender.id))
+  })
+  ipcMain.handle('practice:ack', (event, id: string, sequence: number, verified: boolean) => {
+    requireMainFrame(event)
+    practice.acknowledge(id, sequence, verified)
+  })
+  ipcMain.handle('practice:stop', (event, id: string, interrupted: boolean) => {
+    requireMainFrame(event)
+    practice.stop(id, interrupted ? 'interrupted' : 'stopped')
+  })
+  ipcMain.handle('practice:detach', (event, id: string) => {
+    requireMainFrame(event)
+    if (typeof id === 'string') practice.detach(id)
+  })
   ipcMain.handle('observation:list', event => {
     requireMainFrame(event)
     return observer.list()
   })
   ipcMain.handle('observation:authorize', (event, projectId: string, conversationId: string, choice: string, replaceId?: string) => {
     requireMainFrame(event)
-    if (getConversationState(projectId, conversationId) !== 'idle') throw new Error('Conversation busy')
+    if (practice.active() || getConversationState(projectId, conversationId) !== 'idle') throw new Error('Conversation busy')
     return observer.authorize(conversationKey(projectId, conversationId), choice, replaceId)
   })
   ipcMain.handle('observation:revoke', (event, id: string) => {
@@ -1749,7 +1789,7 @@ app.whenReady().then(async () => {
 
   ipcMain.handle('conversations:runtime-states', () => Object.fromEntries(conversationStates))
   ipcMain.handle('development:send', async (event, projectId: string, conversationId: string, content: string, images: ImageAttachment[] = [], attachments: MediaAttachment[] = [], traceId?: string, continueFromMessageId?: string, observationId?: string) => {
-    if (modelConfigurationSaving || getConversationState(projectId, conversationId) !== 'idle') {
+    if (modelConfigurationSaving || practice.active(conversationKey(projectId, conversationId)) || getConversationState(projectId, conversationId) !== 'idle') {
       return { writtenFiles: [], error: 'A conversation round or debug operation is already running' }
     }
     const key = conversationKey(projectId, conversationId)
@@ -1857,6 +1897,7 @@ let frontendShutdownStarted = false
 app.on('will-quit', (event) => {
   if (frontendShutdownStarted) return
   frontendShutdownStarted = true
+  practice.interrupt()
   event.preventDefault()
   closeAllPendingScreenshots()
   closeAllPreviewWindows()

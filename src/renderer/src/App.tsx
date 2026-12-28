@@ -69,6 +69,7 @@ import { SkillsSettingsPanel } from './components/SkillsSettingsPanel'
 import { KnowledgeBaseSettingsPanel } from './components/KnowledgeBaseSettingsPanel'
 import { AppPreferencesPanel } from './components/AppPreferencesPanel'
 import type { ObservationStatus } from '../../shared/observation'
+import { ControlPracticeDialog } from './components/ControlPracticeDialog'
 import { ObservationBar, ObservationPicker, type ObservationGrant } from './components/WindowObservation'
 import { Composer } from './components/Composer'
 import { useConversationRuntime } from './hooks/useConversationRuntime'
@@ -333,6 +334,7 @@ export function App(): React.JSX.Element {
     ? conversationStates[activeConversationKey] ?? 'idle'
     : 'idle'
   const interactionLocked = activeConversationState !== 'idle' || turnCoordinator.isBusy(activeConversationKey) || Boolean(immediateQueueMessages[activeConversationKey])
+  const [practiceKey, setPracticeKey] = useState<string>()
   const [pickerKey, setPickerKey] = useState<string>()
   const [grant, setGrant] = useState<ObservationGrant>()
   const observation = grant?.conversationKey === activeConversationKey ? grant : undefined
@@ -346,6 +348,7 @@ export function App(): React.JSX.Element {
     })
   }, [observation])
   useEffect(() => {
+    setPracticeKey(undefined)
     setPickerKey(undefined)
     setGrant(current => current?.conversationKey === activeConversationKey ? current : undefined)
   }, [activeConversationKey])
@@ -1804,7 +1807,13 @@ export function App(): React.JSX.Element {
           {observation && <ObservationBar grant={observation} status={observationStatus}
             reselect={interactionLocked ? undefined : () => setPickerKey(activeConversationKey)}
             stop={() => setGrant(undefined)} />}
+          {practiceKey && practiceKey === activeConversationKey && activeProject && activeConversation && !observation && !interactionLocked && (
+            <ControlPracticeDialog key={`practice:${practiceKey}`} projectId={activeProject.id} conversationId={activeConversation.id}
+              onClose={() => setPracticeKey(undefined)} />
+          )}
           <Composer
+            onPractice={window.codey.windowObservationSupported && !observation && !activeQueue.length
+              ? () => setPracticeKey(activeConversationKey) : undefined}
             onObserve={window.codey.windowObservationSupported && !observation && !activeQueue.length
               ? () => setPickerKey(activeConversationKey) : undefined}
             key={activeConversationKey || 'no-conversation'}

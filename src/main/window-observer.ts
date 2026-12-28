@@ -50,6 +50,10 @@ export class WindowObserver {
     this.choices = new Map()
   }
 
+  get authorized(): boolean {
+    return !!this.grant
+  }
+
   active(conversation: string): boolean {
     return this.grant?.conversation === conversation
   }

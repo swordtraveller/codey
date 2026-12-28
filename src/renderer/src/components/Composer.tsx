@@ -57,6 +57,7 @@ type ComposerProps = {
   stopping: boolean
   onError: (message: string) => void
   onNetworkAccessChange: (enabled: boolean) => void
+  onPractice?: () => void
   onObserve?: () => void
   onStop: () => void
   onSubmit: (content: string, images: ImageAttachment[], attachments: MediaAttachment[]) => boolean
@@ -78,6 +79,7 @@ export const Composer = memo(function Composer({
   stopping,
   onError,
   onNetworkAccessChange,
+  onPractice,
   onObserve,
   onStop,
   onSubmit,
@@ -331,6 +333,12 @@ export const Composer = memo(function Composer({
           </Button>
           {attachmentMenuOpen && (
             <div className="attachment-menu-popover" role="menu">
+              {onPractice && (
+                <Button appearance="subtle" className="attachment-menu-item" role="menuitem" type="button"
+                  onClick={() => { setAttachmentMenuOpen(false); onPractice() }}>
+                  {t('practiceTitle')}
+                </Button>
+              )}
               {onObserve && (
                 <Button appearance="subtle" className="attachment-menu-item" role="menuitem" type="button"
                   onClick={() => { setAttachmentMenuOpen(false); onObserve() }}>
