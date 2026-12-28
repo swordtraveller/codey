@@ -1,0 +1,408 @@
+// Windows only. No foreground changes, keyboard input, live titles or screenshots.
+// Run with: node scripts/test-notepad-preflight.mjs
+import assert from 'node:assert/strict'
+import { execFileSync, spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { once } from 'node:events'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+
+assert.equal(process.platform, 'win32')
+const name = `Local\\Codey.PreflightTest.${randomUUID()}`
+const script = readFileSync(new URL('../src/main/notepad-preflight.ps1', import.meta.url), 'utf8')
+  .replace('Local\\Codey.ComputerUse.Desktop', name)
+assert.ok(script.includes(name))
+const exe = join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe')
+const args = source => ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(source, 'utf16le').toString('base64')]
+const bootstrap = readFileSync(new URL('../src/main/notepad-bootstrap.ps1', import.meta.url), 'utf8')
+const input = (source, data) => Buffer.from(source).toString('base64') + '\n' + JSON.stringify(data) + '\n'
+assert.ok(args(bootstrap).at(-1).length < 32000)
+const check = () => execFileSync(exe, args(bootstrap), {
+  input: input(script, { key: '0:0:0:0', title: '无效窗口' }), timeout: 12000,
+  stdio: 'pipe', encoding: 'utf8', windowsHide: true,
+}).trim().split(/\r?\n/)
+const holder = spawn(exe, args(`
+$ErrorActionPreference = 'Stop'
+$mutex = [Threading.Mutex]::new($true, '${name}')
+try {
+  [Console]::WriteLine('held')
+  [void][Console]::ReadLine()
+} finally { $mutex.ReleaseMutex(); $mutex.Dispose() }
+`), { windowsHide: true, timeout: 20000 })
+try {
+  const [ready] = await Promise.race([once(holder.stdout, 'data'), once(holder, 'close')])
+  assert.equal(ready?.toString().trim(), 'held')
+  assert.deepEqual(check(), ['busy'])
+  const closed = once(holder, 'close')
+  holder.stdin.end()
+  assert.equal((await closed)[0], 0)
+  assert.deepEqual(check(), ['waiting', 'changed'])
+  console.log('Passed: native preflight, session mutex contention and release, invalid target rejection.')
+} finally {
+  if (holder.exitCode === null) holder.kill()
+}
+
+// Exercise the production editor checks and sampling loop with a virtual clock and
+// synthetic Win32/UIA providers. No desktop calls or test-only switches in Codey.
+const fixture = script.replace(/    delegate bool WindowCallback[\s\S]*?(?=    static string Focus\()/, `
+    static string scenario;
+    static long now;
+    static IntPtr windowId = new IntPtr(1);
+    static string content;
+    static int requestedStep, completedSteps, charOffset, sends, reads, permits, acknowledgements;
+    static bool requested;
+    static bool IsTwoLine() { return scenario.StartsWith("twoLine"); }
+    static bool IsInput() { return scenario.StartsWith("input") || IsTwoLine(); }
+    static Target Identify(IntPtr window) {
+        string key = ((scenario == "inputReplaced" && requested) ||
+            (scenario == "inputAfterReplaced" && sends > 0) ||
+            (scenario == "twoLineReplaced" && requestedStep >= 2)) ? "2" : "1";
+        return new Target { key = key, title = sends > 0 ? "*test" : "test", pid = 42 };
+    }
+    static IntPtr GetForegroundWindow() {
+        return (scenario == "blur" && now >= 300) || (scenario == "inputLost" && requested) ||
+            (scenario == "inputAfterLost" && sends > 0) ||
+            (scenario == "twoLineFocusLost" && completedSteps >= 1) ? IntPtr.Zero : windowId;
+    }
+    const int messageFlags = 0x22;
+    const char sample = '\u9a8c';
+    static long PackedCaret(int position) { return (long)position * 0x10001L; }
+    static long Query(IntPtr field, int message) {
+        if (field.ToInt64() != 2) return -1;
+        if (message == textLength) {
+            if (scenario == "inputUnavailable") return -1;
+            if (scenario == "inputNonempty" || (scenario == "inputTakeover" && now >= 300) ||
+                (scenario == "inputLate" && requested) || (scenario == "inputExtra" && sends > 0)) return 2;
+            return content.Length;
+        }
+        if (message == selection) {
+            if (scenario == "inputSelection") return 1;
+            if ((scenario == "inputCaret" || scenario == "twoLineCaret") && sends > 0) return 0;
+            return PackedCaret(CaretPosition(content));
+        }
+        return -1;
+    }
+    static bool SendSample(IntPtr field) {
+        IntPtr result;
+        return Send(field, 0x102, new IntPtr((int)sample), new IntPtr(1), messageFlags, 250, out result) != IntPtr.Zero;
+    }
+    static bool ReadSample(IntPtr field) {
+        IntPtr result;
+        var text = new StringBuilder(3);
+        return Read(field, 0xD, new IntPtr(text.Capacity), text, messageFlags, 150, out result) != IntPtr.Zero &&
+            result.ToInt64() == 1 && text.Length == 1 && text[0] == sample;
+    }
+    static bool RequestPermit() {
+        if (requested || !scenario.StartsWith("input")) throw new Exception("Unexpected permit");
+        requested = true;
+        if (scenario == "inputStale") now += 251;
+        return scenario != "inputOrphan";
+    }
+    static string Chunk(int step) { return step == 1 ? "验收甲" : step == 2 ? "\\r" : "编号 731"; }
+    static bool RequestPermit(int step) {
+        if (!IsTwoLine() || step != requestedStep + 1) throw new Exception("Unexpected step permit");
+        requestedStep = step;
+        charOffset = 0;
+        permits++;
+        return scenario != "twoLinePermitLost" || step != 2;
+    }
+    static bool AcknowledgeStep(int step, bool last) {
+        if (!IsTwoLine() || step != completedSteps + 1) throw new Exception("Unexpected step acknowledgement");
+        acknowledgements++;
+        if (scenario == "twoLineAckLost" && step == 1) return false;
+        completedSteps = step;
+        if (scenario == "twoLineExtra" && step == 1) content += "x";
+        return true;
+    }
+    static IntPtr Send(IntPtr field, int msg, IntPtr w, IntPtr l, int flags, int ms, out IntPtr result) {
+        if (!IsInput() || field.ToInt64() != 2) throw new Exception("Unexpected destination");
+        result = IntPtr.Zero;
+        if (msg == 0x100 && IsTwoLine() && requestedStep == 2 && charOffset == 0) {
+            if (scenario == "twoLineTimeout") return IntPtr.Zero;
+            charOffset++;
+            sends++;
+            content += "\\r\\n";
+        } else if (msg == 0x101 && IsTwoLine() && requestedStep == 2 && charOffset == 1) {
+            // Key-up completes the one committed Return action; it does not add text.
+        } else if (msg == 0x102) {
+            if (IsTwoLine()) {
+                string chunk = Chunk(requestedStep);
+                if (requestedStep <= 0 || charOffset >= chunk.Length || (char)w.ToInt64() != chunk[charOffset]) throw new Exception("Wrong two-line action");
+                if (scenario == "twoLineTimeout" && requestedStep == 2) return IntPtr.Zero;
+                char value = (char)w.ToInt64();
+                charOffset++;
+                sends++;
+                content += value.ToString();
+            } else {
+                if (!requested || w.ToInt64() != 0x9a8c || l.ToInt64() != 1 || ++sends != 1) throw new Exception("Wrong action");
+                content += "验";
+                if (scenario == "inputTimeout") return IntPtr.Zero;
+            }
+        } else if (msg == textLength) {
+            long value = Query(field, msg);
+            if (value < 0) return IntPtr.Zero;
+            result = new IntPtr(value);
+        } else if (msg == selection) {
+            long value = Query(field, msg);
+            if (value < 0) return IntPtr.Zero;
+            result = new IntPtr(value);
+        } else throw new Exception("Unexpected message");
+        return new IntPtr(1);
+    }
+    static IntPtr Read(IntPtr field, int msg, IntPtr w, StringBuilder text, int flags, int ms, out IntPtr result) {
+        if (field.ToInt64() != 2 || msg != 0xD || !IsInput()) throw new Exception("Unexpected read");
+        reads++;
+        string value = scenario == "inputMismatch" || scenario == "twoLineMismatch" ? "?" : content;
+        text.Append(value);
+        result = new IntPtr(value.Length);
+        return new IntPtr(1);
+    }
+    static bool SendReturnOnce(IntPtr field) {
+        IntPtr result;
+        if (ClassName(field).IndexOf("RichEdit", StringComparison.OrdinalIgnoreCase) >= 0) {
+            if (Send(field, 0x100, new IntPtr(0x0D), new IntPtr(1), messageFlags, 250, out result) == IntPtr.Zero) return false;
+            return Send(field, 0x101, new IntPtr(0x0D), new IntPtr(unchecked((int)0xC0000001)), messageFlags, 250, out result) != IntPtr.Zero;
+        }
+        return Send(field, 0x102, new IntPtr(0x0D), new IntPtr(1), messageFlags, 250, out result) != IntPtr.Zero;
+    }
+    static bool SendTextOnce(IntPtr field, string text) {
+        foreach (char value in text) {
+            if (value == '\\r') {
+                if (!SendReturnOnce(field)) return false;
+                continue;
+            }
+            IntPtr result;
+            if (Send(field, 0x102, new IntPtr((int)value), new IntPtr(1), messageFlags, 250, out result) == IntPtr.Zero) return false;
+        }
+        return true;
+    }
+    static bool ReadExact(IntPtr field, string expected) {
+        var text = new StringBuilder(expected.Length + 2);
+        IntPtr result;
+        return Read(field, 0xD, new IntPtr(text.Capacity), text, messageFlags, 150, out result) != IntPtr.Zero &&
+            result.ToInt64() == expected.Length && text.ToString() == expected;
+    }
+    static int CaretPosition(string text) {
+        int position = text.Length;
+        for (int i = 0; i + 1 < text.Length; i++) if (text[i] == '\\r' && text[i + 1] == '\\n') position--;
+        return position;
+    }
+    static bool CaretAt(IntPtr field, string text) { return Query(field, selection) == PackedCaret(CaretPosition(text)); }
+    static int GetWindowThreadProcessId(IntPtr h, out int pid) {
+        bool child = h != windowId;
+        pid = child && scenario == "foreign" ? 43 : 42;
+        if (child && scenario == "invalid") return 0;
+        if (child && (scenario.StartsWith("multi") || (scenario == "reused" && now >= 300))) return 8;
+        return 7;
+    }
+    static bool GetGUIThreadInfo(int thread, ref Gui info) {
+        info.active = windowId;
+        info.focus = new IntPtr(scenario == "switch" && now >= 300 ? 3 : 2);
+        if (thread == 8) {
+            if (scenario == "multiMismatch" || (scenario == "multiLost" && now >= 300)) info.focus = new IntPtr(3);
+            if (scenario == "multiInactive") info.active = IntPtr.Zero;
+            if (scenario == "multiMenu") info.flags = 4;
+            if (scenario == "multiUnavailable") return false;
+        }
+        return scenario != "settle" || now >= 200;
+    }
+    static IntPtr GetAncestor(IntPtr h, int flag) { return scenario == "wrongRoot" ? new IntPtr(4) : windowId; }
+    static bool IsWindowEnabled(IntPtr h) { return scenario != "disabled"; }
+    static bool IsWindowVisible(IntPtr h) { return scenario != "hidden"; }
+    static string ClassName(IntPtr h) { return "RICHEDITD2DPT"; }
+    static int GetStyle(IntPtr h, int index) { return scenario == "search" ? 0 : scenario == "readonly" ? 0x804 : 4; }
+    class AutomationElement {
+        static AutomationElement editor = new AutomationElement();
+        public static AutomationElement FromHandle(IntPtr h) { return editor; }
+        public static AutomationElement FocusedElement { get {
+            if ((scenario == "inputUiaLost" && requested) || (scenario == "twoLineUiaLost" && requestedStep >= 2) ||
+                scenario == "other" || scenario == "multiOther" || (scenario == "settle" && now < 500) || (scenario == "lost" && now >= 300))
+                return new AutomationElement();
+            return editor;
+        } }
+        public AutomationElement Current { get { return this; } }
+        public int ProcessId = 42;
+        public bool IsPassword = false, IsEnabled = true, IsOffscreen = false, HasKeyboardFocus = false;
+        public ControlType ControlType = System.Windows.Automation.ControlType.Document;
+    }
+    class Automation { public static bool Compare(AutomationElement a, AutomationElement b) { return a == b; } }
+    public static string Run(string test) {
+        scenario = test;
+        now = 0;
+        requested = false;
+        requestedStep = completedSteps = charOffset = sends = reads = permits = acknowledgements = 0;
+        content = scenario == "inputNonempty" || scenario == "twoLineNonempty" ? "xx" : "";
+        string mode = scenario.StartsWith("input") ? "single" : IsTwoLine() ? "twoLine" : "focus";
+        string result = Monitor("1", "test", mode) + ":" + now;
+        if (scenario.StartsWith("input")) return result + ":" + sends + ":" + reads;
+        if (IsTwoLine()) return result + ":" + sends + ":" + reads + ":" + permits + ":" + acknowledgements;
+        return result;
+    }
+`)
+  .replace('var clock = Stopwatch.StartNew();', 'Stopwatch clock = null;')
+  .replaceAll('clock.ElapsedMilliseconds', 'NotepadProbe.now')
+  .replace('Thread.Sleep(100);', 'NotepadProbe.now += 100;')
+  .replace(/if \(\$request.key\)[\s\S]*$/, `
+foreach ($test in $request.tests) { [Console]::WriteLine([NotepadProbe]::Run($test)) }
+`)
+assert.ok(!fixture.includes('DllImport') && fixture.includes('static string Monitor('))
+const expectations = {
+  settle: 'passed:5500', other: 'uiaFocus:2000', search: 'notMultiline:2000', readonly: 'protectedEditor:2000',
+  wrongRoot: 'wrongRoot:2000', foreign: 'wrongProcess:2000', invalid: 'wrongProcess:2000',
+  disabled: 'disabledField:2000', hidden: 'hiddenField:2000', multi: 'passed:5000',
+  multiMismatch: 'threadFocus:2000', multiInactive: 'threadFocus:2000', multiUnavailable: 'threadFocus:2000',
+  multiMenu: 'menuActive:2000', multiOther: 'uiaFocus:2000', multiLost: 'lost:300', reused: 'lost:300',
+  lost: 'lost:300', blur: 'lost:300', switch: 'lost:300',
+}
+Object.assign(expectations, {
+  inputOk: 'verified:5000:1:1', inputNonempty: 'notEmpty:0:0:0', inputTakeover: 'notEmpty:300:0:0',
+  inputSelection: 'unreadable:0:0:0', inputUnavailable: 'unreadable:0:0:0', inputLate: 'notEmpty:5000:0:0',
+  inputUiaLost: 'lost:5000:0:0', inputLost: 'lost:5000:0:0', inputReplaced: 'changed:5000:0:0', inputStale: 'lost:5251:0:0', inputOrphan: 'lost:5000:0:0',
+  inputTimeout: 'uncertain:5000:1:0', inputAfterLost: 'uncertain:5000:1:0', inputAfterReplaced: 'uncertain:5000:1:0',
+  inputExtra: 'uncertain:5000:1:0', inputMismatch: 'uncertain:5000:1:1', inputCaret: 'uncertain:5000:1:1',
+  twoLineOk: 'verified:5000:10:5:3:3', twoLineNonempty: 'notEmpty:0:0:0:0:0',
+  twoLinePermitLost: 'lost:5000:3:1:2:1', twoLineFocusLost: 'uncertain:5000:3:1:2:1',
+  twoLineReplaced: 'uncertain:5000:3:1:2:1', twoLineUiaLost: 'uncertain:5000:3:1:2:1',
+  twoLineMismatch: 'uncertain:5000:3:1:1:0', twoLineCaret: 'uncertain:5000:3:1:1:0',
+  twoLineAckLost: 'lost:5000:3:1:1:1', twoLineExtra: 'uncertain:5000:3:2:2:1',
+  twoLineTimeout: 'uncertain:5000:3:2:2:1',
+})
+const actual = execFileSync(exe, args(bootstrap), {
+  input: input(fixture, { tests: Object.keys(expectations) }), timeout: 12000,
+  stdio: 'pipe', encoding: 'utf8', windowsHide: true,
+}).trim().split(/\r?\n/)
+assert.deepEqual(actual, Object.values(expectations).flatMap(result =>
+  result.startsWith('passed:') || result.startsWith('lost:') || (result.split(':').length >= 4 && result.split(':')[1] !== '0') ? ['waiting', 'checking', result] : ['waiting', result]))
+console.log(`Passed: ${Object.keys(expectations).length} simulated focus, editor, input, two-line and readback checks.`)
+// Exercise the actual line protocol with open stdin, including parent exit at ready.
+const handshake = fixture.replace(/    static bool RequestPermit\(\) \{[\s\S]*?\n    \}/, `
+    static bool RequestPermit() {
+        requested = true;
+        Console.WriteLine("ready");
+        return Console.ReadLine() == "commit";
+    }`)
+assert.ok(!handshake.includes('DllImport') && handshake.includes('Console.ReadLine() == "commit"'))
+for (const permit of ['commit\n', '']) {
+  const child = spawn(exe, args(bootstrap), { windowsHide: true, timeout: 12000 })
+  let output = ''
+  child.stdout.setEncoding('utf8').on('data', data => {
+    output += data
+    if (output.trimEnd().endsWith('ready')) child.stdin.end(permit)
+  })
+  const closed = once(child, 'close')
+  child.stdin.write(input(handshake, { tests: ['inputOk'] }))
+  assert.equal((await closed)[0], 0)
+  assert.deepEqual(output.trim().split(/\r?\n/), ['waiting', 'checking', 'ready', permit ? 'verified:5000:1:1' : 'lost:5000:0:0'])
+}
+console.log('Passed: live helper handshake and EOF rejection with simulated controls.')
+
+// Exercise each two-line permit and readback acknowledgement through real stdin.
+const twoLineHandshake = fixture
+  .replace(/    static bool RequestPermit\(int step\) \{[\s\S]*?\n    \}/, `
+    static bool RequestPermit(int step) {
+        if (!IsTwoLine() || step != requestedStep + 1) throw new Exception("Unexpected step permit");
+        requestedStep = step;
+        charOffset = 0;
+        permits++;
+        Console.WriteLine("ready:" + step);
+        return Console.ReadLine() == "commit:" + step;
+    }`)
+  .replace(/    static bool AcknowledgeStep\(int step, bool last\) \{[\s\S]*?\n    \}/, `
+    static bool AcknowledgeStep(int step, bool last) {
+        if (!IsTwoLine() || step != completedSteps + 1) throw new Exception("Unexpected step acknowledgement");
+        acknowledgements++;
+        Console.WriteLine("step:" + step);
+        if (!last && Console.ReadLine() != "next:" + step) return false;
+        completedSteps = step;
+        return true;
+    }`)
+assert.ok(twoLineHandshake.includes('Console.ReadLine() == "commit:" + step'))
+assert.ok(twoLineHandshake.includes('Console.ReadLine() != "next:" + step'))
+async function runTwoLineProtocol(stopAt) {
+  const child = spawn(exe, args(bootstrap), { windowsHide: true, timeout: 12000 })
+  const lines = []
+  let buffer = ''
+  child.stdout.setEncoding('utf8').on('data', data => {
+    buffer += data
+    while (buffer.includes('\n')) {
+      const end = buffer.indexOf('\n')
+      const line = buffer.slice(0, end).trim()
+      buffer = buffer.slice(end + 1)
+      lines.push(line)
+      const ready = /^ready:(\d)$/.exec(line)
+      const step = /^step:(\d)$/.exec(line)
+      if (ready) {
+        const number = Number(ready[1])
+        if (stopAt === `eof-ready-${number}`) child.stdin.end()
+        else child.stdin.write(stopAt === 'wrong-first' && number === 1 ? 'commit:2\n' : `commit:${number}\n`)
+      } else if (step && Number(step[1]) < 3) {
+        const number = Number(step[1])
+        if (stopAt === 'stop-after-first' && number === 1) child.stdin.end()
+        else child.stdin.write(stopAt === 'wrong-next' && number === 1 ? 'next:2\n' : `next:${number}\n`)
+      }
+    }
+  })
+  child.stdin.write(input(twoLineHandshake, { tests: ['twoLineOk'] }))
+  assert.equal((await once(child, 'close'))[0], 0)
+  return lines
+}
+assert.deepEqual(await runTwoLineProtocol('complete'), [
+  'waiting', 'checking', 'ready:1', 'step:1', 'ready:2', 'step:2', 'ready:3', 'step:3', 'verified:5000:10:5:3:3',
+])
+assert.deepEqual(await runTwoLineProtocol('eof-ready-1'), [
+  'waiting', 'checking', 'ready:1', 'lost:5000:0:0:1:0',
+])
+assert.deepEqual(await runTwoLineProtocol('eof-ready-2'), [
+  'waiting', 'checking', 'ready:1', 'step:1', 'ready:2', 'lost:5000:3:1:2:1',
+])
+assert.deepEqual(await runTwoLineProtocol('stop-after-first'), [
+  'waiting', 'checking', 'ready:1', 'step:1', 'lost:5000:3:1:1:1',
+])
+assert.deepEqual(await runTwoLineProtocol('wrong-first'), [
+  'waiting', 'checking', 'ready:1', 'lost:5000:0:0:1:0',
+])
+assert.deepEqual(await runTwoLineProtocol('wrong-next'), [
+  'waiting', 'checking', 'ready:1', 'step:1', 'lost:5000:3:1:1:1',
+])
+console.log('Passed: two-line per-step permit, readback acknowledgement, order and abort handshakes.')
+// Exercise the real cross-process marshalling against two private, never-shown
+// controls. No window enumeration, activation, keyboard queue or user document.
+const controls = spawn(exe, args(`
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+$plain = New-Object System.Windows.Forms.TextBox
+$plain.Multiline = $true
+$rich = New-Object System.Windows.Forms.RichTextBox
+try {
+  [Console]::WriteLine("$($plain.Handle.ToInt64()) $($rich.Handle.ToInt64())")
+  while ($true) { [Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 5 }
+} finally { $plain.Dispose(); $rich.Dispose() }
+`), { windowsHide: true, timeout: 20000 })
+try {
+  const [handles] = await Promise.race([once(controls.stdout, 'data'), once(controls, 'close')])
+  assert.match(String(handles).trim(), /^\d+ \d+$/)
+  const probe = script.slice(0, script.indexOf('    static string Focus(')) + `
+    const int textLength = 0xE, selection = 0xB0;
+    public static string Verify(long handle, int pid) {
+        var field = new IntPtr(handle);
+        int owner;
+        if (GetWindowThreadProcessId(field, out owner) == 0 || owner != pid || IsWindowVisible(field)) throw new Exception();
+        if (Query(field, textLength) != 0 || Query(field, selection) != 0) return "initial state";
+        if (!SendTextOnce(field, "验收甲") || Query(field, textLength) != 3 || !ReadExact(field, "验收甲") || !CaretAt(field, "验收甲")) return "first line";
+        if (!SendTextOnce(field, "\\r") || Query(field, textLength) != 5 || !ReadExact(field, "验收甲\\r\\n") || !CaretAt(field, "验收甲\\r\\n")) return "line break";
+        if (!SendTextOnce(field, "编号 731") || Query(field, textLength) != 11 || !ReadExact(field, "验收甲\\r\\n编号 731") || !CaretAt(field, "验收甲\\r\\n编号 731")) return "second line";
+        return Query(field, textLength) + ":" + ReadExact(field, "验收甲\\r\\n编号 731") + ":" + CaretAt(field, "验收甲\\r\\n编号 731");
+    }
+}
+"@
+foreach ($handle in $request.handles) { [Console]::WriteLine([NotepadProbe]::Verify($handle, $request.owner)) }
+`
+  const readback = execFileSync(exe, args(bootstrap), {
+    input: input(probe, { handles: String(handles).trim().split(' '), owner: controls.pid }),
+    timeout: 12000, stdio: 'pipe', encoding: 'utf8', windowsHide: true,
+  })
+  assert.deepEqual(readback.trim().split(/\r?\n/), ['11:True:True', '11:True:True'])
+  console.log('Passed: cross-process two-line text, newline, caret and readback on private Edit and RichEdit controls.')
+} finally {
+  if (controls.exitCode === null) controls.kill()
+}

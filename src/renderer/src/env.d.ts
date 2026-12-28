@@ -1,3 +1,4 @@
+import type { NotepadMode, PreflightProgress, PreflightResult } from '../../shared/notepad-preflight'
 import type { PracticeEvent, PracticeMode } from '../../shared/control-practice'
 import type { ObservationStatus, WindowChoice } from '../../shared/observation'
 import type { UsageAnalytics, UsageAnalyticsQuery } from '../../shared/usage-analytics'
@@ -184,6 +185,10 @@ declare global {
         continueFromMessageId?: string,
         observationId?: string,
       ): Promise<DevelopmentResult>
+      listNotepads(projectId: string, conversationId: string, mode: NotepadMode): Promise<WindowChoice[]>
+      startPreflight(projectId: string, conversationId: string, id: string, mode: NotepadMode): Promise<PreflightResult>
+      stopPreflight(id: string): Promise<void>
+      onPreflightProgress(listener: (id: string, state: PreflightProgress) => void): () => void
       authorizePractice(projectId: string, conversationId: string, mode: PracticeMode): Promise<string>
       readyPractice(id: string): Promise<void>
       acknowledgePractice(id: string, sequence: number, verified: boolean): Promise<void>

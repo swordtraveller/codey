@@ -1,3 +1,4 @@
+import type { NotepadMode, PreflightProgress } from '../shared/notepad-preflight'
 import type { PracticeEvent, PracticeMode } from '../shared/control-practice'
 import type { ObservationStatus } from '../shared/observation'
 import type { UsageAnalytics, UsageAnalyticsQuery } from '../shared/usage-analytics'
@@ -237,6 +238,14 @@ contextBridge.exposeInMainWorld(
       ipcRenderer.invoke('conversations:set-read-state', projectId, conversationId, lastReadMessageId, lastReadAt),
     develop: (projectId: string, conversationId: string, content: string, images: ImageAttachment[] = [], attachments: MediaAttachment[] = [], traceId?: string, continueFromMessageId?: string, observationId?: string) =>
       ipcRenderer.invoke('development:send', projectId, conversationId, content, images, attachments, traceId, continueFromMessageId, observationId),
+    listNotepads: (projectId: string, conversationId: string, mode: NotepadMode) => ipcRenderer.invoke('preflight:list', projectId, conversationId, mode),
+    startPreflight: (projectId: string, conversationId: string, id: string, mode: NotepadMode) => ipcRenderer.invoke('preflight:start', projectId, conversationId, id, mode),
+    stopPreflight: (id: string) => ipcRenderer.invoke('preflight:stop', id),
+    onPreflightProgress: (listener: (id: string, state: PreflightProgress) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, id: string, state: PreflightProgress) => listener(id, state)
+      ipcRenderer.on('preflight:progress', handler)
+      return () => ipcRenderer.removeListener('preflight:progress', handler)
+    },
     authorizePractice: (projectId: string, conversationId: string, mode: PracticeMode) =>
       ipcRenderer.invoke('practice:authorize', projectId, conversationId, mode),
     readyPractice: (id: string) => ipcRenderer.invoke('practice:ready', id),

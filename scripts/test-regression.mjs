@@ -6,6 +6,7 @@ const project = fileURLToPath(new URL('../', import.meta.url))
 const suites = [
   'src/main/computer-use-coordinator.test.ts',
   'src/main/control-practice.test.ts',
+  'src/main/notepad-preflight.test.ts',
   'tests/workspace.test.ts',
   'tests/workspace-immediate.test.ts',
   'tests/workspace-pagination.test.ts',
