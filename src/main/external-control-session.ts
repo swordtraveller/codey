@@ -61,13 +61,14 @@ export class ExternalControlSession<Snapshot> {
     this.run = { id: taskId, targetId: grant.targetId, signal, frames: new Map() }
   }
 
-  async observeFrame(taskId: string): Promise<string> {
+  async observeFrame(taskId: string, expected?: Snapshot): Promise<string> {
     const run = this.requireRun(taskId)
     try {
       run.signal.throwIfAborted()
       const snapshot = await this.adapter.observe(run.targetId, run.signal)
       run.signal.throwIfAborted()
-      if (this.run !== run || !this.adapter.isReady(snapshot, run.targetId)) throw new Error('Target is not ready')
+      if (this.run !== run || !this.adapter.isReady(snapshot, run.targetId) ||
+          (expected !== undefined && !this.adapter.sameInputContext(expected, snapshot))) throw new Error('Target is not ready')
       const frameId = this.coordinator.observeFrame(taskId, run.targetId)
       run.frames.set(frameId, { snapshot, targetId: run.targetId })
       return frameId

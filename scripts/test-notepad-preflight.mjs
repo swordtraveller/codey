@@ -21,6 +21,54 @@ const check = () => execFileSync(exe, args(bootstrap), {
   input: input(script, { key: '0:0:0:0', title: '无效窗口' }), timeout: 12000,
   stdio: 'pipe', encoding: 'utf8', windowsHide: true,
 }).trim().split(/\r?\n/)
+const externalScript = readFileSync(new URL('../src/main/windows-external-control.ps1', import.meta.url), 'utf8').replace(/\r\n/g, '\n')
+let externalExitCode = 0
+try {
+  execFileSync(exe, args(bootstrap), {
+    input: input(externalScript, { operation: 'observe', targetId: '0:0:0:0' }), timeout: 12000,
+    stdio: 'pipe', encoding: 'utf8', windowsHide: true,
+  })
+} catch (error) { externalExitCode = error.status }
+assert.equal(externalExitCode, 3, 'External-control PowerShell/C# guard must compile then reject an invalid target')
+const classCheckDispatch = `    $snapshot = [WindowInputProbe]::Observe([string]$request.targetId)
+    [Console]::Write((ConvertTo-Json -InputObject $snapshot -Compress -Depth 4))`
+const classCheckScript = externalScript.replace(classCheckDispatch,
+  '    [Console]::Write(([WindowInputProbe]::IsSupportedClass([string]$request.className)).ToString().ToLowerInvariant())')
+assert.notEqual(classCheckScript, externalScript, 'External class check dispatch must be found')
+for (const [className, supported] of [
+  ['WindowsForms10.EDIT.app.0.2bf8098_r8_ad1', true],
+  ['WindowsForms10.BUTTON.app.0.2bf8098_r8_ad1', false],
+  ['WindowsForms10.EDITX.app.0.2bf8098_r8_ad1', false],
+  ['Edit', true],
+]) {
+  const result = execFileSync(exe, args(bootstrap), {
+    input: input(classCheckScript, { operation: 'observe', targetId: '0:0:0:0', className }), timeout: 12000,
+    stdio: 'pipe', encoding: 'utf8', windowsHide: true,
+  })
+  assert.equal(result.trim(), String(supported), `Production Edit-class guard for ${className}`)
+}
+
+// Exercise production PowerShell conversion into its nested C# Snapshot type.
+// The native dispatch statement is replaced, so the smoke test never edits a control.
+const typeTextDispatch = `    $receipt = [WindowInputProbe]::TypeText([string]$request.targetId, $snapshot, [string]$request.text)
+    [Console]::Write((ConvertTo-Json -InputObject $receipt -Compress -Depth 3))`
+const typeTextShapeScript = externalScript.replace(typeTextDispatch,
+  '    [Console]::Write((ConvertTo-Json -InputObject $snapshot -Compress -Depth 4))')
+assert.notEqual(typeTextShapeScript, externalScript, 'External typeText dispatch block must be found')
+const typeTextSnapshot = {
+  targetId: '123:456:789:321', windowHandle: '123', processId: 456, threadId: 789,
+  title: 'Shape smoke test', focusHandle: '987', focusThreadId: 789,
+  className: 'Edit', automationId: 'body', text: '验收', caret: 2, selectionStart: 2, selectionEnd: 2,
+  foreground: true, visible: true, enabled: true, editable: true, password: false,
+}
+const marshalledSnapshot = execFileSync(exe, args(bootstrap), {
+  input: input(typeTextShapeScript, { operation: 'typeText', targetId: typeTextSnapshot.targetId,
+    snapshot: typeTextSnapshot, text: '甲' }), timeout: 12000,
+  stdio: 'pipe', encoding: 'utf8', windowsHide: true,
+})
+assert.deepEqual(JSON.parse(marshalledSnapshot.trim()), typeTextSnapshot,
+  'typeText snapshot fields must survive PowerShell-to-C# marshalling and JSON output')
+
 const holder = spawn(exe, args(`
 $ErrorActionPreference = 'Stop'
 $mutex = [Threading.Mutex]::new($true, '${name}')
@@ -37,7 +85,7 @@ try {
   holder.stdin.end()
   assert.equal((await closed)[0], 0)
   assert.deepEqual(check(), ['waiting', 'changed'])
-  console.log('Passed: native preflight, session mutex contention and release, invalid target rejection.')
+  console.log('Passed: native preflight, session mutex contention, invalid target rejection and external-control request marshalling.')
 } finally {
   if (holder.exitCode === null) holder.kill()
 }
@@ -52,8 +100,11 @@ const fixture = script.replace(/    delegate bool WindowCallback[\s\S]*?(?=    s
     static int requestedStep, completedSteps, charOffset, sends, reads, permits, acknowledgements, selectedStart = -1, selectedEnd = -1;
     static bool requested, selectionMutationApplied;
     static bool IsTwoLine() { return scenario.StartsWith("twoLine"); }
+    static bool IsTakeover() { return scenario.StartsWith("takeover"); }
     static bool IsReplace() { return scenario.StartsWith("replace"); }
-    static bool IsInput() { return scenario.StartsWith("input") || IsTwoLine() || IsReplace(); }
+    static bool IsInsert() { return scenario.StartsWith("insert"); }
+    const string insertion = " 自7";
+    static bool IsInput() { return scenario.StartsWith("input") || IsTwoLine() || IsTakeover() || IsReplace() || IsInsert(); }
     static Target Identify(IntPtr window) {
         string key = ((scenario == "inputReplaced" && requested) ||
             (scenario == "inputAfterReplaced" && sends > 0) ||
@@ -71,8 +122,8 @@ const fixture = script.replace(/    delegate bool WindowCallback[\s\S]*?(?=    s
             selectionMutationApplied = true;
         }
         return (scenario == "blur" && now >= 300) || (scenario == "inputLost" && requested) ||
-            (scenario == "inputAfterLost" && sends > 0) ||
-            (scenario == "twoLineFocusLost" && completedSteps >= 1) ||
+            (scenario == "inputAfterLost" && sends > 0) || (scenario == "insertLost" && sends > 0) ||
+            ((scenario == "twoLineFocusLost" && completedSteps >= 1) || (scenario == "takeoverFocusLost" && completedSteps >= 4)) ||
             (scenario == "replaceFocusLost" && requested) ? IntPtr.Zero : windowId;
     }
     const int messageFlags = 0x22;
@@ -87,6 +138,12 @@ const fixture = script.replace(/    delegate bool WindowCallback[\s\S]*?(?=    s
             return content.Length;
         }
         if (message == selection) {
+            if (IsInsert()) {
+                if (scenario == "insertSelection") return 0x50004;
+                if (scenario == "insertMoved" && now >= 300 || scenario == "insertLateMove" && requested ||
+                    scenario == "insertAfterMove" && sends > 0) return 0;
+                return PackedCaret(4 + sends);
+            }
             if (IsReplace() && selectedStart >= 0) return ((long)selectedEnd << 16) | (uint)selectedStart;
             if (scenario == "inputSelection") return 1;
             if ((scenario == "inputCaret" || scenario == "twoLineCaret") && sends > 0) return 0;
@@ -106,21 +163,22 @@ const fixture = script.replace(/    delegate bool WindowCallback[\s\S]*?(?=    s
             result.ToInt64() == 1 && text.Length == 1 && text[0] == sample;
     }
     static bool RequestPermit() {
-        if (requested || (!scenario.StartsWith("input") && !IsReplace())) throw new Exception("Unexpected permit");
+        if (requested || (!scenario.StartsWith("input") && !IsReplace() && !IsInsert())) throw new Exception("Unexpected permit");
         requested = true;
         if (scenario == "inputStale") now += 251;
         return scenario != "inputOrphan";
     }
     static string Chunk(int step) { return step == 1 ? "验收甲" : step == 2 ? "\\r" : "编号 731"; }
+    static string TestChunk(int step) { return IsTwoLine() ? Chunk(step) : step % 2 == 1 ? ((step + 1) / 2).ToString() : "\\r"; }
     static bool RequestPermit(int step) {
-        if (!IsTwoLine() || step != requestedStep + 1) throw new Exception("Unexpected step permit");
+        if ((!IsTwoLine() && !IsTakeover()) || step != requestedStep + 1) throw new Exception("Unexpected step permit");
         requestedStep = step;
         charOffset = 0;
         permits++;
         return scenario != "twoLinePermitLost" || step != 2;
     }
     static bool AcknowledgeStep(int step, bool last) {
-        if (!IsTwoLine() || step != completedSteps + 1) throw new Exception("Unexpected step acknowledgement");
+        if ((!IsTwoLine() && !IsTakeover()) || step != completedSteps + 1) throw new Exception("Unexpected step acknowledgement");
         acknowledgements++;
         if (scenario == "twoLineAckLost" && step == 1) return false;
         completedSteps = step;
@@ -130,23 +188,27 @@ const fixture = script.replace(/    delegate bool WindowCallback[\s\S]*?(?=    s
     static IntPtr Send(IntPtr field, int msg, IntPtr w, IntPtr l, int flags, int ms, out IntPtr result) {
         if (!IsInput() || field.ToInt64() != 2) throw new Exception("Unexpected destination");
         result = IntPtr.Zero;
-        if (IsReplace() && msg == 0xB1) {
+        if (IsInsert() && msg == 0x102) {
+            if (!requested || sends >= insertion.Length || (char)w.ToInt64() != insertion[sends]) throw new Exception("Wrong insertion");
+            content = content.Insert(5 + sends++, ((char)w.ToInt64()).ToString());
+            if (scenario == "insertTimeout") return IntPtr.Zero;
+        } else if (IsReplace() && msg == 0xB1) {
             if (!requested || w.ToInt64() != 2 || l.ToInt64() != 3 || selectedStart >= 0) throw new Exception("Wrong replacement selection");
             selectedStart = 2; selectedEnd = 3;
         } else if (IsReplace() && msg == 0x102) {
             if (!requested || w.ToInt64() != 0x4E59 || l.ToInt64() != 1 || selectedStart != 2 || selectedEnd != 3 || ++sends != 1) throw new Exception("Wrong replacement action");
             content = content.Remove(2, 1).Insert(2, "乙");
             selectedStart = selectedEnd = 3;
-        } else if (msg == 0x100 && IsTwoLine() && requestedStep == 2 && charOffset == 0) {
+        } else if (msg == 0x100 && (IsTwoLine() || IsTakeover()) && TestChunk(requestedStep) == "\\r" && charOffset == 0) {
             if (scenario == "twoLineTimeout") return IntPtr.Zero;
             charOffset++;
             sends++;
             content += "\\r\\n";
-        } else if (msg == 0x101 && IsTwoLine() && requestedStep == 2 && charOffset == 1) {
+        } else if (msg == 0x101 && (IsTwoLine() || IsTakeover()) && TestChunk(requestedStep) == "\\r" && charOffset == 1) {
             // Key-up completes the one committed Return action; it does not add text.
         } else if (msg == 0x102) {
-            if (IsTwoLine()) {
-                string chunk = Chunk(requestedStep);
+            if (IsTwoLine() || IsTakeover()) {
+                string chunk = TestChunk(requestedStep);
                 if (requestedStep <= 0 || charOffset >= chunk.Length || (char)w.ToInt64() != chunk[charOffset]) throw new Exception("Wrong two-line action");
                 if (scenario == "twoLineTimeout" && requestedStep == 2) return IntPtr.Zero;
                 char value = (char)w.ToInt64();
@@ -173,6 +235,7 @@ const fixture = script.replace(/    delegate bool WindowCallback[\s\S]*?(?=    s
         if (field.ToInt64() != 2 || msg != 0xD || !IsInput()) throw new Exception("Unexpected read");
         reads++;
         string value = scenario == "inputMismatch" || scenario == "twoLineMismatch" || scenario == "replaceMismatch" && sends > 0 ? "?" : content;
+        if (scenario == "insertMismatch" && sends > 0 || scenario == "insertEdited" && now >= 300) value = "!" + value.Substring(1);
         text.Append(value);
         result = new IntPtr(value.Length);
         return new IntPtr(1);
@@ -272,12 +335,21 @@ const fixture = script.replace(/    delegate bool WindowCallback[\s\S]*?(?=    s
         requestedStep = completedSteps = charOffset = sends = reads = permits = acknowledgements = 0;
         selectedStart = selectedEnd = -1;
         content = IsReplace() ? (scenario == "replaceNonempty" ? "not the fixed text" : "验收甲\\r\\n编号 731") :
-            scenario == "inputNonempty" || scenario == "twoLineNonempty" ? "xx" : "";
-        string mode = scenario.StartsWith("input") ? "single" : IsTwoLine() ? "twoLine" : IsReplace() ? "replace" : "focus";
+            scenario == "inputNonempty" || scenario == "twoLineNonempty" || scenario == "takeoverNonempty" ? "xx" : "";
+        if (IsInsert()) {
+            content = "首行\\r\\n左右";
+            if (scenario == "insertFull") content = new string('x', 4094);
+            if (scenario == "insertTooLong") content = new string('x', 4097);
+            string input = scenario == "insertSeparator" ? "a\\u2028b" : scenario == "insertFormat" ? "a\\u202eb" : insertion;
+            string outcome = Monitor("1", "test", "insert", input);
+            if (outcome == "verified" && content != "首行\\r\\n左 自7右") throw new Exception("Surrounding text changed");
+            return outcome + ":" + now + ":" + sends + ":" + (requested ? 1 : 0);
+        }
+        string mode = scenario.StartsWith("input") ? "single" : IsTwoLine() ? "twoLine" : IsTakeover() ? "takeover" : IsReplace() ? "replace" : "focus";
         string result = Monitor("1", "test", mode) + ":" + now;
         if (scenario.StartsWith("input")) return result + ":" + sends + ":" + reads;
         if (IsReplace()) return result + ":" + sends + ":" + (requested ? 1 : 0) + ":" + (selectedStart >= 0 ? 1 : 0);
-        if (IsTwoLine()) return result + ":" + sends + ":" + reads + ":" + permits + ":" + acknowledgements;
+        if (IsTwoLine() || IsTakeover()) return result + ":" + sends + ":" + reads + ":" + permits + ":" + acknowledgements;
         return result;
     }
 `)
@@ -302,12 +374,19 @@ Object.assign(expectations, {
   inputUiaLost: 'lost:5000:0:0', inputLost: 'lost:5000:0:0', inputReplaced: 'changed:5000:0:0', inputStale: 'lost:5251:0:0', inputOrphan: 'lost:5000:0:0',
   inputTimeout: 'uncertain:5000:1:0', inputAfterLost: 'uncertain:5000:1:0', inputAfterReplaced: 'uncertain:5000:1:0',
   inputExtra: 'uncertain:5000:1:0', inputMismatch: 'uncertain:5000:1:1', inputCaret: 'uncertain:5000:1:1',
+  takeoverOk: 'verified:5000:20:37:19:19', takeoverNonempty: 'notEmpty:0:0:0:0:0',
+  takeoverFocusLost: 'uncertain:5000:4:7:5:4',
   twoLineOk: 'verified:5000:10:5:3:3', twoLineNonempty: 'notEmpty:0:0:0:0:0',
   twoLinePermitLost: 'lost:5000:3:1:2:1', twoLineFocusLost: 'uncertain:5000:3:1:2:1',
   twoLineReplaced: 'uncertain:5000:3:1:2:1', twoLineUiaLost: 'uncertain:5000:3:1:2:1',
   twoLineMismatch: 'uncertain:5000:3:1:1:0', twoLineCaret: 'uncertain:5000:3:1:1:0',
   twoLineAckLost: 'lost:5000:3:1:1:1', twoLineExtra: 'uncertain:5000:3:2:2:1',
   twoLineTimeout: 'uncertain:5000:3:2:2:1',
+  insertOk: 'verified:5000:3:1', insertSelection: 'unreadable:0:0:0', insertMoved: 'unreadable:300:0:0',
+  insertFull: 'tooLong:0:0:0', insertTooLong: 'tooLong:0:0:0', insertEdited: 'unreadable:300:0:0',
+  insertSeparator: 'unreadable:0:0:0', insertFormat: 'unreadable:0:0:0', insertLateMove: 'uncertain:5000:0:1',
+  insertMismatch: 'uncertain:5000:1:1', insertAfterMove: 'uncertain:5000:1:1', insertLost: 'uncertain:5000:1:1',
+  insertTimeout: 'uncertain:5000:1:1',
   replaceOk: 'verified:5000:1:1:1', replaceNonempty: 'notEmpty:0:0:0:0', replaceCaret: 'unreadable:0:0:0:0',
   replaceMismatch: 'uncertain:5000:1:1:1', replaceFocusLost: 'lost:5000:0:1:0', replaceReplaced: 'uncertain:5000:1:1:1',
   replaceEditedAfterSelect: 'uncertain:5000:0:1:1', replaceSelectionChanged: 'uncertain:5000:0:1:1',
@@ -318,7 +397,7 @@ const actual = execFileSync(exe, args(bootstrap), {
 }).trim().split(/\r?\n/)
 assert.deepEqual(actual, Object.values(expectations).flatMap(result =>
   result.startsWith('passed:') || result.startsWith('lost:') || (result.split(':').length >= 4 && result.split(':')[1] !== '0') ? ['waiting', 'checking', result] : ['waiting', result]))
-console.log(`Passed: ${Object.keys(expectations).length} simulated focus, editor, input, two-line, fixed replacement and readback checks.`)
+console.log(`Passed: ${Object.keys(expectations).length} simulated focus, editor, input, two-line, fixed replacement, custom insertion and readback checks.`)
 // Exercise the actual line protocol with open stdin, including parent exit at ready.
 const handshake = fixture.replace(/    static bool RequestPermit\(\) \{[\s\S]*?\n    \}/, `
     static bool RequestPermit() {
@@ -327,7 +406,7 @@ const handshake = fixture.replace(/    static bool RequestPermit\(\) \{[\s\S]*?\
         return Console.ReadLine() == "commit";
     }`)
 assert.ok(!handshake.includes('DllImport') && handshake.includes('Console.ReadLine() == "commit"'))
-for (const scenario of ['inputOk', 'replaceOk']) {
+for (const scenario of ['inputOk', 'replaceOk', 'insertOk']) {
   for (const permit of ['commit\n', '']) {
     const child = spawn(exe, args(bootstrap), { windowsHide: true, timeout: 12000 })
     let output = ''
@@ -338,20 +417,20 @@ for (const scenario of ['inputOk', 'replaceOk']) {
     const closed = once(child, 'close')
     child.stdin.write(input(handshake, { tests: [scenario] }))
     assert.equal((await closed)[0], 0)
-    const committed = scenario === 'inputOk' ? 'verified:5000:1:1' : 'verified:5000:1:1:1'
-    const rejected = scenario === 'inputOk' ? 'lost:5000:0:0' : 'lost:5000:0:1:0'
+    const committed = expectations[scenario]
+    const rejected = scenario === 'insertOk' ? 'lost:5000:0:1' : scenario === 'inputOk' ? 'lost:5000:0:0' : 'lost:5000:0:1:0'
     assert.deepEqual(output.trim().split(/\r?\n/), ['waiting', 'checking', 'ready', permit ? committed : rejected])
   }
 }
-console.log('Passed: live single-input and replacement handshakes, commit permits, and EOF rejection with simulated controls.')
+console.log('Passed: live single-input, replacement and insertion handshakes, commit permits, and EOF rejection with simulated controls.')
 
 
 
-// Exercise each two-line permit and readback acknowledgement through real stdin.
-const twoLineHandshake = fixture
+// Exercise each multi-step permit and readback acknowledgement through real stdin.
+const sequenceHandshake = fixture
   .replace(/    static bool RequestPermit\(int step\) \{[\s\S]*?\n    \}/, `
     static bool RequestPermit(int step) {
-        if (!IsTwoLine() || step != requestedStep + 1) throw new Exception("Unexpected step permit");
+        if ((!IsTwoLine() && !IsTakeover()) || step != requestedStep + 1) throw new Exception("Unexpected step permit");
         requestedStep = step;
         charOffset = 0;
         permits++;
@@ -360,16 +439,18 @@ const twoLineHandshake = fixture
     }`)
   .replace(/    static bool AcknowledgeStep\(int step, bool last\) \{[\s\S]*?\n    \}/, `
     static bool AcknowledgeStep(int step, bool last) {
-        if (!IsTwoLine() || step != completedSteps + 1) throw new Exception("Unexpected step acknowledgement");
+        if ((!IsTwoLine() && !IsTakeover()) || step != completedSteps + 1) throw new Exception("Unexpected step acknowledgement");
         acknowledgements++;
         Console.WriteLine("step:" + step);
         if (!last && Console.ReadLine() != "next:" + step) return false;
         completedSteps = step;
         return true;
     }`)
-assert.ok(twoLineHandshake.includes('Console.ReadLine() == "commit:" + step'))
-assert.ok(twoLineHandshake.includes('Console.ReadLine() != "next:" + step'))
-async function runTwoLineProtocol(stopAt) {
+assert.ok(sequenceHandshake.includes('Console.ReadLine() == "commit:" + step'))
+assert.ok(sequenceHandshake.includes('Console.ReadLine() != "next:" + step'))
+async function runSequenceProtocol(stopAt) {
+  const takeover = stopAt.startsWith('takeover')
+  const maxSteps = takeover ? 19 : 3
   const child = spawn(exe, args(bootstrap), { windowsHide: true, timeout: 12000 })
   const lines = []
   let buffer = ''
@@ -380,42 +461,50 @@ async function runTwoLineProtocol(stopAt) {
       const line = buffer.slice(0, end).trim()
       buffer = buffer.slice(end + 1)
       lines.push(line)
-      const ready = /^ready:(\d)$/.exec(line)
-      const step = /^step:(\d)$/.exec(line)
+      const ready = /^ready:(\d+)$/.exec(line)
+      const step = /^step:(\d+)$/.exec(line)
       if (ready) {
         const number = Number(ready[1])
         if (stopAt === `eof-ready-${number}`) child.stdin.end()
         else child.stdin.write(stopAt === 'wrong-first' && number === 1 ? 'commit:2\n' : `commit:${number}\n`)
-      } else if (step && Number(step[1]) < 3) {
+      } else if (step && Number(step[1]) < maxSteps) {
         const number = Number(step[1])
-        if (stopAt === 'stop-after-first' && number === 1) child.stdin.end()
+        if (stopAt === 'stop-after-first' && number === 1 || stopAt === 'takeover-stop-after-third' && number === 6) child.stdin.end()
         else child.stdin.write(stopAt === 'wrong-next' && number === 1 ? 'next:2\n' : `next:${number}\n`)
       }
     }
   })
-  child.stdin.write(input(twoLineHandshake, { tests: ['twoLineOk'] }))
+  child.stdin.write(input(sequenceHandshake, { tests: [takeover ? 'takeoverOk' : 'twoLineOk'] }))
   assert.equal((await once(child, 'close'))[0], 0)
   return lines
 }
-assert.deepEqual(await runTwoLineProtocol('complete'), [
+assert.deepEqual(await runSequenceProtocol('complete'), [
   'waiting', 'checking', 'ready:1', 'step:1', 'ready:2', 'step:2', 'ready:3', 'step:3', 'verified:5000:10:5:3:3',
 ])
-assert.deepEqual(await runTwoLineProtocol('eof-ready-1'), [
+assert.deepEqual(await runSequenceProtocol('eof-ready-1'), [
   'waiting', 'checking', 'ready:1', 'lost:5000:0:0:1:0',
 ])
-assert.deepEqual(await runTwoLineProtocol('eof-ready-2'), [
+assert.deepEqual(await runSequenceProtocol('eof-ready-2'), [
   'waiting', 'checking', 'ready:1', 'step:1', 'ready:2', 'lost:5000:3:1:2:1',
 ])
-assert.deepEqual(await runTwoLineProtocol('stop-after-first'), [
+assert.deepEqual(await runSequenceProtocol('stop-after-first'), [
   'waiting', 'checking', 'ready:1', 'step:1', 'lost:5000:3:1:1:1',
 ])
-assert.deepEqual(await runTwoLineProtocol('wrong-first'), [
+assert.deepEqual(await runSequenceProtocol('wrong-first'), [
   'waiting', 'checking', 'ready:1', 'lost:5000:0:0:1:0',
 ])
-assert.deepEqual(await runTwoLineProtocol('wrong-next'), [
+assert.deepEqual(await runSequenceProtocol('wrong-next'), [
   'waiting', 'checking', 'ready:1', 'step:1', 'lost:5000:3:1:1:1',
 ])
-console.log('Passed: two-line per-step permit, readback acknowledgement, order and abort handshakes.')
+const takeoverSteps = []
+for (let step = 1; step <= 19; step++) takeoverSteps.push('ready:' + step, 'step:' + step)
+assert.deepEqual(await runSequenceProtocol('takeover-complete'), [
+  'waiting', 'checking', ...takeoverSteps, 'verified:5000:20:37:19:19',
+])
+assert.deepEqual(await runSequenceProtocol('takeover-stop-after-third'), [
+  'waiting', 'checking', ...takeoverSteps.slice(0, 12), 'lost:5000:6:11:6:6',
+])
+console.log('Passed: two-line and paced 10-line per-step permits, exact readback, and stop after line 3.')
 // Exercise the real cross-process marshalling against two private, never-shown
 // controls. No window enumeration, activation, keyboard queue or user document.
 const controls = spawn(exe, args(`
@@ -432,7 +521,8 @@ try {
 try {
   const [handles] = await Promise.race([once(controls.stdout, 'data'), once(controls, 'close')])
   assert.match(String(handles).trim(), /^\d+ \d+$/)
-  const probe = script.slice(0, script.indexOf('    static string Focus(')) + `
+  const probe = script.slice(0, script.indexOf('    static string Focus(')) +
+    script.slice(script.indexOf('    static string InsertionPoint('), script.indexOf('    static bool ValidInsertion(')) + `
     const int textLength = 0xE, selection = 0xB0;
     public static string Verify(long handle, int pid) {
         var field = new IntPtr(handle);
@@ -445,7 +535,14 @@ try {
         if (ReplaceSourceIssue(field) != null) return "replacement source";
         if (!SelectRange(field, 2, 3) || !ReplaceSelectionReady(field) || !SendTextOnce(field, "乙")) return "replacement dispatch";
         if (Query(field, textLength) != 11 || !ReadExact(field, "验收乙\\r\\n编号 731") || !CaretAtPosition(field, 3)) return "replacement readback";
-        return Query(field, textLength) + ":" + ReadExact(field, "验收乙\\r\\n编号 731") + ":" + CaretAtPosition(field, 3);
+        int caret;
+        string document;
+        int middle = CaretPosition(field, "验收乙\\r\\n编号 ");
+        if (!SelectRange(field, middle, middle + 1) || InsertionPoint(field, 2, out document, out caret) != "unreadable") return "selection not rejected";
+        if (!SelectRange(field, middle, middle) || InsertionPoint(field, 2, out document, out caret) != null || caret != 8) return "insertion point";
+        if (!SendTextOnce(field, "新5") || InsertionPoint(field, 0, out document, out caret) != null ||
+            document != "验收乙\\r\\n编号 新5731" || caret != 10) return "insertion readback";
+        return "verified";
     }
 }
 "@
@@ -455,8 +552,8 @@ foreach ($handle in $request.handles) { [Console]::WriteLine([NotepadProbe]::Ver
     input: input(probe, { handles: String(handles).trim().split(' '), owner: controls.pid }),
     timeout: 12000, stdio: 'pipe', encoding: 'utf8', windowsHide: true,
   })
-  assert.deepEqual(readback.trim().split(/\r?\n/), ['11:True:True', '11:True:True'])
-  console.log('Passed: cross-process two-line entry, fixed character replacement, caret and readback on private Edit and RichEdit controls.')
+  assert.deepEqual(readback.trim().split(/\r?\n/), ['verified', 'verified'])
+  console.log('Passed: cross-process two-line entry, fixed character replacement, custom insertion, caret and readback on private Edit and RichEdit controls.')
 } finally {
   if (controls.exitCode === null) controls.kill()
 }

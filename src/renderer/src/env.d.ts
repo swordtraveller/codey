@@ -1,4 +1,5 @@
 import type { NotepadMode, PreflightProgress, PreflightResult } from '../../shared/notepad-preflight'
+import type { ExternalEditorProgress, ExternalEditorResult } from '../../shared/external-editor'
 import type { PracticeEvent, PracticeMode } from '../../shared/control-practice'
 import type { ObservationStatus, WindowChoice } from '../../shared/observation'
 import type { UsageAnalytics, UsageAnalyticsQuery } from '../../shared/usage-analytics'
@@ -186,9 +187,13 @@ declare global {
         observationId?: string,
       ): Promise<DevelopmentResult>
       listNotepads(projectId: string, conversationId: string, mode: NotepadMode): Promise<WindowChoice[]>
-      startPreflight(projectId: string, conversationId: string, id: string, mode: NotepadMode): Promise<PreflightResult>
+      startPreflight(projectId: string, conversationId: string, id: string, mode: NotepadMode, text?: string): Promise<PreflightResult>
       stopPreflight(id: string): Promise<void>
       onPreflightProgress(listener: (id: string, state: PreflightProgress) => void): () => void
+      listExternalEditorWindows(projectId: string, conversationId: string): Promise<WindowChoice[]>
+      startExternalEditorInsert(projectId: string, conversationId: string, choiceId: string, text: string): Promise<ExternalEditorResult>
+      stopExternalEditorInsert(id: string): Promise<void>
+      onExternalEditorProgress(listener: (id: string, state: ExternalEditorProgress) => void): () => void
       authorizePractice(projectId: string, conversationId: string, mode: PracticeMode): Promise<string>
       readyPractice(id: string): Promise<void>
       acknowledgePractice(id: string, sequence: number, verified: boolean): Promise<void>

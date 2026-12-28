@@ -1,4 +1,5 @@
 import type { NotepadMode, PreflightProgress } from '../shared/notepad-preflight'
+import type { ExternalEditorProgress, ExternalEditorResult } from '../shared/external-editor'
 import type { PracticeEvent, PracticeMode } from '../shared/control-practice'
 import type { ObservationStatus } from '../shared/observation'
 import type { UsageAnalytics, UsageAnalyticsQuery } from '../shared/usage-analytics'
@@ -239,12 +240,22 @@ contextBridge.exposeInMainWorld(
     develop: (projectId: string, conversationId: string, content: string, images: ImageAttachment[] = [], attachments: MediaAttachment[] = [], traceId?: string, continueFromMessageId?: string, observationId?: string) =>
       ipcRenderer.invoke('development:send', projectId, conversationId, content, images, attachments, traceId, continueFromMessageId, observationId),
     listNotepads: (projectId: string, conversationId: string, mode: NotepadMode) => ipcRenderer.invoke('preflight:list', projectId, conversationId, mode),
-    startPreflight: (projectId: string, conversationId: string, id: string, mode: NotepadMode) => ipcRenderer.invoke('preflight:start', projectId, conversationId, id, mode),
+    startPreflight: (projectId: string, conversationId: string, id: string, mode: NotepadMode, text?: string) => ipcRenderer.invoke('preflight:start', projectId, conversationId, id, mode, text),
     stopPreflight: (id: string) => ipcRenderer.invoke('preflight:stop', id),
     onPreflightProgress: (listener: (id: string, state: PreflightProgress) => void) => {
       const handler = (_event: Electron.IpcRendererEvent, id: string, state: PreflightProgress) => listener(id, state)
       ipcRenderer.on('preflight:progress', handler)
       return () => ipcRenderer.removeListener('preflight:progress', handler)
+    },
+    listExternalEditorWindows: (projectId: string, conversationId: string) =>
+      ipcRenderer.invoke('external-editor:list', projectId, conversationId),
+    startExternalEditorInsert: (projectId: string, conversationId: string, id: string, text: string) =>
+      ipcRenderer.invoke('external-editor:start', projectId, conversationId, id, text),
+    stopExternalEditorInsert: (id: string) => ipcRenderer.invoke('external-editor:stop', id),
+    onExternalEditorProgress: (listener: (id: string, state: ExternalEditorProgress) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, id: string, state: ExternalEditorProgress) => listener(id, state)
+      ipcRenderer.on('external-editor:progress', handler)
+      return () => ipcRenderer.removeListener('external-editor:progress', handler)
     },
     authorizePractice: (projectId: string, conversationId: string, mode: PracticeMode) =>
       ipcRenderer.invoke('practice:authorize', projectId, conversationId, mode),

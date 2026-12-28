@@ -256,28 +256,29 @@ public static class NotepadProbe {
             Query(bound, selection) != 0x10001 || !StillFocused(window, target, bound, thread)) return "uncertain";
         return "verified";
     }
-    static string TwoLine(IntPtr window, Target target, IntPtr bound, int thread) {
-        string[] chunks = new string[] { "验收甲", "\r", "编号 731" };
-        string[] expected = new string[] { "验收甲", "验收甲\r\n", "验收甲\r\n编号 731" };
-        for (int i = 0; i < chunks.Length; i++) {
-            int step = i + 1;
-            // Every step needs its own parent commit and is revalidated against the
-            // exact prior readback. EOF or a mismatched sequence is never a permit.
+    static string Sequence(IntPtr window, Target target, IntPtr bound, int thread, bool takeover) {
+        string[] chunks = takeover
+            ? new string[] { "1", "\r", "2", "\r", "3", "\r", "4", "\r", "5", "\r", "6", "\r", "7", "\r", "8", "\r", "9", "\r", "10" }
+            : new string[] { "验收甲", "\r", "编号 731" };
+        string expected = "";
+        // Each step needs a new parent permit and the exact prior readback.
+        for (int step = 1; step <= chunks.Length; step++) {
             if (!RequestPermit(step)) return "lost";
-            var before = Identify(window);
-            if (before == null || before.key != target.key || (step == 1 && before.title != target.title)) return i == 0 ? "changed" : "uncertain";
-            if (!StillFocused(window, target, bound, thread) || Accessible(bound, target.pid) != null) return i == 0 ? "lost" : "uncertain";
-            if (i == 0) {
+            var current = Identify(window);
+            if (current == null || current.key != target.key || (step == 1 && current.title != target.title)) return step == 1 ? "changed" : "uncertain";
+            if (!StillFocused(window, target, bound, thread) || Accessible(bound, target.pid) != null) return step == 1 ? "lost" : "uncertain";
+            if (step == 1) {
                 string issue = Empty(bound);
                 if (issue != null) return issue;
-            } else if (!ReadExact(bound, expected[i - 1]) || !CaretAt(bound, expected[i - 1])) return "uncertain";
-            if (!StillFocused(window, target, bound, thread) || Accessible(bound, target.pid) != null) return i == 0 ? "lost" : "uncertain";
-            if (!SendTextOnce(bound, chunks[i])) return "uncertain";
+            } else if (!ReadExact(bound, expected) || !CaretAt(bound, expected)) return "uncertain";
+            if (!StillFocused(window, target, bound, thread) || Accessible(bound, target.pid) != null) return step == 1 ? "lost" : "uncertain";
+            string chunk = chunks[step - 1];
+            if (!SendTextOnce(bound, chunk)) return "uncertain";
+            expected += chunk == "\r" ? "\r\n" : chunk;
             var after = Identify(window);
             if (after == null || after.key != target.key || !StillFocused(window, target, bound, thread) ||
-                Accessible(bound, target.pid) != null || Query(bound, textLength) != expected[i].Length ||
-                !ReadExact(bound, expected[i]) || !CaretAt(bound, expected[i]) ||
-                !StillFocused(window, target, bound, thread)) return "uncertain";
+                Accessible(bound, target.pid) != null || Query(bound, textLength) != expected.Length ||
+                !ReadExact(bound, expected) || !CaretAt(bound, expected) || !StillFocused(window, target, bound, thread)) return "uncertain";
             if (!AcknowledgeStep(step, step == chunks.Length)) return "lost";
         }
         return "verified";
@@ -305,11 +306,69 @@ public static class NotepadProbe {
             !StillFocused(window, target, bound, thread)) return "uncertain";
         return "verified";
     }
-    static string Monitor(string key, string title, string mode) {
+    // EM_GETSEL counts a RichEdit CRLF as one unit; WM_GETTEXT returns both.
+    // Keep the bounded document and its UTF-16 offset inside the helper only.
+    static string InsertionPoint(IntPtr field, int extra, out string text, out int offset) {
+        text = null;
+        offset = -1;
+        long length = Query(field, textLength);
+        if (length < 0) return "unreadable";
+        if (length > 4096 - extra) return "tooLong";
+        var buffer = new StringBuilder((int)length + 2);
+        IntPtr result;
+        if (Read(field, 0xD, new IntPtr(buffer.Capacity), buffer, messageFlags, 150, out result) == IntPtr.Zero ||
+            result.ToInt64() != length || buffer.Length != length) return "unreadable";
+        text = buffer.ToString();
+        long packed = Query(field, selection);
+        int position = (int)(packed & 0xffff);
+        if (packed != position * 0x10001L || position > length) return "unreadable";
+        offset = position;
+        string name = ClassName(field);
+        if (name.Length == 0) return "unreadable";
+        if (name.IndexOf("RichEdit", StringComparison.OrdinalIgnoreCase) >= 0) {
+            for (int i = 0; i < offset && i + 1 < text.Length; i++) {
+                if (text[i] == '\r' && text[i + 1] == '\n') { offset++; i++; }
+            }
+        }
+        if (offset > length || (offset > 0 && offset < length &&
+            (Char.IsSurrogatePair(text, offset - 1) || (text[offset - 1] == '\r' && text[offset] == '\n')))) return "unreadable";
+        return null;
+    }
+    static bool ValidInsertion(string input) {
+        if (String.IsNullOrEmpty(input) || input.Length > 32) return false;
+        foreach (char value in input) {
+            if (Char.IsControl(value) || Char.IsSurrogate(value) || value == '\u2028' || value == '\u2029' ||
+                Char.GetUnicodeCategory(value) == System.Globalization.UnicodeCategory.Format) return false;
+        }
+        return true;
+    }
+    static string Insert(IntPtr window, Target target, IntPtr bound, int thread, string input,
+                         string expected, int caret, Stopwatch clock, long last) {
+        if (!RequestPermit()) return "lost";
+        // One parent permit, not a blind batch: each readback also guards the next character.
+        for (int i = 0; i <= input.Length; i++) {
+            var current = Identify(window);
+            string text;
+            int offset;
+            if (current == null || current.key != target.key || (i == 0 && current.title != target.title) ||
+                !StillFocused(window, target, bound, thread) || Accessible(bound, target.pid) != null ||
+                InsertionPoint(bound, input.Length - i, out text, out offset) != null || text != expected || offset != caret ||
+                !StillFocused(window, target, bound, thread) || clock.ElapsedMilliseconds - last > 750) return "uncertain";
+            if (i == input.Length) return "verified";
+            last = clock.ElapsedMilliseconds;
+            string next = input[i].ToString();
+            if (!SendTextOnce(bound, next)) return "uncertain";
+            expected = expected.Insert(caret, next);
+            caret++;
+        }
+        return "uncertain";
+    }
+    static string Monitor(string key, string title, string mode, string input = null) {
         IntPtr window = new IntPtr(long.Parse(key.Split(':')[0]));
         var clock = Stopwatch.StartNew();
         IntPtr bound = IntPtr.Zero;
-        int boundThread = 0;
+        int boundThread = 0, initialCaret = -1;
+        string initialText = null;
         long activated = -1, started = -1, last = -1;
         Console.WriteLine("waiting");
         while (true) {
@@ -336,12 +395,23 @@ public static class NotepadProbe {
                     if (bound != IntPtr.Zero) return "lost";
                     if (now - activated >= 2000) return issue;
                 } else {
-                    if (mode == "single" || mode == "twoLine") {
+                    if (mode == "single" || mode == "twoLine" || mode == "takeover") {
                         string empty = Empty(field);
                         if (empty != null) return empty;
                     } else if (mode == "replace") {
                         string sourceIssue = ReplaceSourceIssue(field);
                         if (sourceIssue != null) return sourceIssue;
+                    }
+                    if (mode == "insert") {
+                        if (!ValidInsertion(input)) return "unreadable";
+                        string text;
+                        int caret;
+                        string problem = InsertionPoint(field, input.Length, out text, out caret);
+                        if (problem != null) return problem;
+                        if (initialText != null && (initialText != text || initialCaret != caret)) return "unreadable";
+                        initialText = text;
+                        initialCaret = caret;
+                        now = clock.ElapsedMilliseconds;
                     }
                     if (bound == IntPtr.Zero) {
                         bound = field;
@@ -355,8 +425,9 @@ public static class NotepadProbe {
                         if (final == null || final.key != key || final.title != title) return "changed";
                         if (!StillFocused(window, target, bound, boundThread)) return "lost";
                         if (mode == "single") return Single(window, final, bound, boundThread, clock, now);
-                        if (mode == "twoLine") return TwoLine(window, final, bound, boundThread);
+                        if (mode == "twoLine" || mode == "takeover") return Sequence(window, final, bound, boundThread, mode == "takeover");
                         if (mode == "replace") return Replace(window, final, bound, boundThread);
+                        if (mode == "insert") return Insert(window, final, bound, boundThread, input, initialText, initialCaret, clock, now);
                         return "passed";
                     }
                 }
@@ -364,18 +435,18 @@ public static class NotepadProbe {
             Thread.Sleep(100);
         }
     }
-    public static string Check(string key, string title, string mode) {
+    public static string Check(string key, string title, string mode, string input = null) {
         using (var mutex = new Mutex(false, @"Local\Codey.ComputerUse.Desktop")) {
             try { if (!mutex.WaitOne(0)) return "busy"; }
             catch (AbandonedMutexException) { /* The previous helper has exited. */ }
-            try { return Monitor(key, title, mode); }
+            try { return Monitor(key, title, mode, input); }
             finally { mutex.ReleaseMutex(); }
         }
     }
 }
 "@
 if ($request.key) {
-  [Console]::Write([NotepadProbe]::Check($request.key, $request.title, $request.mode))
+  [Console]::Write([NotepadProbe]::Check($request.key, $request.title, $request.mode, [string]$request.text))
 } else {
   $targets = @([NotepadProbe]::List())
   [Console]::Write((ConvertTo-Json -InputObject $targets -Compress -Depth 3))

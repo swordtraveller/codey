@@ -71,6 +71,7 @@ import { AppPreferencesPanel } from './components/AppPreferencesPanel'
 import type { ObservationStatus } from '../../shared/observation'
 import type { NotepadMode } from '../../shared/notepad-preflight'
 import { NotepadPreflightDialog } from './components/NotepadPreflightDialog'
+import { ExternalEditorDialog } from './components/ExternalEditorDialog'
 import { ControlPracticeDialog } from './components/ControlPracticeDialog'
 import { ObservationBar, ObservationPicker, type ObservationGrant } from './components/WindowObservation'
 import { Composer } from './components/Composer'
@@ -337,6 +338,7 @@ export function App(): React.JSX.Element {
     : 'idle'
   const interactionLocked = activeConversationState !== 'idle' || turnCoordinator.isBusy(activeConversationKey) || Boolean(immediateQueueMessages[activeConversationKey])
   const [notepad, setNotepad] = useState<{ key: string; mode: NotepadMode }>()
+  const [externalEditorKey, setExternalEditorKey] = useState<string>()
   const [practiceKey, setPracticeKey] = useState<string>()
   const [pickerKey, setPickerKey] = useState<string>()
   const [grant, setGrant] = useState<ObservationGrant>()
@@ -352,6 +354,7 @@ export function App(): React.JSX.Element {
   }, [observation])
   useEffect(() => {
     setNotepad(undefined)
+    setExternalEditorKey(undefined)
     setPracticeKey(undefined)
     setPickerKey(undefined)
     setGrant(current => current?.conversationKey === activeConversationKey ? current : undefined)
@@ -1815,11 +1818,17 @@ export function App(): React.JSX.Element {
             <NotepadPreflightDialog key={`${notepad.mode}:${notepad.key}`} mode={notepad.mode} projectId={activeProject.id} conversationId={activeConversation.id}
               onClose={() => setNotepad(undefined)} />
           )}
+          {externalEditorKey === activeConversationKey && activeProject && activeConversation && !observation && !interactionLocked && (
+            <ExternalEditorDialog key={`external-editor:${externalEditorKey}`} projectId={activeProject.id} conversationId={activeConversation.id}
+              onClose={() => setExternalEditorKey(undefined)} />
+          )}
           {practiceKey && practiceKey === activeConversationKey && activeProject && activeConversation && !observation && !interactionLocked && (
             <ControlPracticeDialog key={`practice:${practiceKey}`} projectId={activeProject.id} conversationId={activeConversation.id}
               onClose={() => setPracticeKey(undefined)} />
           )}
           <Composer
+            onExternalEditor={window.codey.windowObservationSupported && !observation && !activeQueue.length
+              ? () => setExternalEditorKey(activeConversationKey) : undefined}
             onPreflight={window.codey.windowObservationSupported && !observation && !activeQueue.length
               ? mode => setNotepad({ key: activeConversationKey, mode }) : undefined}
             onPractice={window.codey.windowObservationSupported && !observation && !activeQueue.length

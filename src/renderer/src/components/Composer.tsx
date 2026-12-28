@@ -1,7 +1,7 @@
 import { Button, Switch, Textarea } from '@fluentui/react-components'
 import { memo, useEffect, useRef, useState, type ChangeEvent, type ClipboardEvent, type FormEvent } from 'react'
 import { useTranslation } from 'react-i18next'
-import type { NotepadMode } from '../../../shared/notepad-preflight'
+import { notepadModes, type NotepadMode } from '../../../shared/notepad-preflight'
 import type { ImageAttachment, ImageMediaType, MediaAttachment, MediaKind } from '../../../shared/types'
 import { maximumImageAttachmentBytes, maximumImageAttachments, supportedImageMediaTypes } from '../../../shared/image-attachments'
 import {
@@ -59,6 +59,7 @@ type ComposerProps = {
   onError: (message: string) => void
   onNetworkAccessChange: (enabled: boolean) => void
   onPreflight?: (mode: NotepadMode) => void
+  onExternalEditor?: () => void
   onPractice?: () => void
   onObserve?: () => void
   onStop: () => void
@@ -82,6 +83,7 @@ export const Composer = memo(function Composer({
   onError,
   onNetworkAccessChange,
   onPreflight,
+  onExternalEditor,
   onPractice,
   onObserve,
   onStop,
@@ -336,12 +338,18 @@ export const Composer = memo(function Composer({
           </Button>
           {attachmentMenuOpen && (
             <div className="attachment-menu-popover" role="menu">
-              {onPreflight && (['focus', 'single', 'twoLine', 'replace'] as const).map(mode => (
+              {onPreflight && notepadModes.map(mode => (
                 <Button key={mode} appearance="subtle" className="attachment-menu-item" role="menuitem" type="button"
                   onClick={() => { setAttachmentMenuOpen(false); onPreflight(mode) }}>
-                  {t(mode === 'single' ? 'singleTitle' : mode === 'twoLine' ? 'twoLineTitle' : mode === 'replace' ? 'replaceTitle' : 'preflightTitle')}
+                  {t(mode === 'focus' ? 'preflightTitle' : `${mode}Title`)}
                 </Button>
               ))}
+              {onExternalEditor && (
+                <Button appearance="subtle" className="attachment-menu-item" role="menuitem" type="button"
+                  onClick={() => { setAttachmentMenuOpen(false); onExternalEditor() }}>
+                  {t('externalEditorTitle')}
+                </Button>
+              )}
               {onPractice && (
                 <Button appearance="subtle" className="attachment-menu-item" role="menuitem" type="button"
                   onClick={() => { setAttachmentMenuOpen(false); onPractice() }}>

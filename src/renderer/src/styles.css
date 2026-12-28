@@ -1250,6 +1250,15 @@ h1 {
   font: 15px/1.35 monospace;
 }
 
+.notepad-insert-field {
+  display: grid;
+  gap: 6px;
+}
+
+.notepad-insert-field small {
+  color: #555;
+}
+
 .observation-select {
   width: 100%;
   min-width: 0;

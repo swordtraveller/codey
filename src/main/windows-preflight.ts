@@ -8,15 +8,15 @@ import script from './notepad-preflight.ps1?raw'
 
 const source = Buffer.from(script, 'utf8').toString('base64')
 const program = Buffer.from(bootstrap, 'utf16le').toString('base64')
-const executable = join(process.env.SystemRoot ?? 'C:\Windows', 'System32/WindowsPowerShell/v1.0/powershell.exe')
+const executable = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32/WindowsPowerShell/v1.0/powershell.exe')
 
 // Separate lines for bundled code, JSON data and one-shot, per-step permits.
 function run(target?: WindowTarget, progress?: (state: PreflightProgress) => void, signal?: AbortSignal,
-  mode: NotepadMode = 'focus', permit?: PermitInput): Promise<string> {
+  mode: NotepadMode = 'focus', permit?: PermitInput, text?: string): Promise<string> {
   return new Promise((resolve, reject) => {
     signal?.throwIfAborted()
     const child = spawn(executable, ['-NoProfile', '-NonInteractive', '-EncodedCommand', program], {
-      windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'], timeout: target ? 48_000 : 12_000,
+      windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'], timeout: !target ? 12_000 : mode === 'takeover' ? 61_000 : 48_000,
     })
     const terminate = (): void => { child.kill() }
     signal?.addEventListener('abort', terminate, { once: true })
@@ -26,6 +26,8 @@ function run(target?: WindowTarget, progress?: (state: PreflightProgress) => voi
     let execution: Promise<void> | undefined
     let pendingStep: { step: number; resolve: () => void; reject: (error: Error) => void } | undefined
     let lastStep = 0
+    let nextTimer: ReturnType<typeof setTimeout> | undefined
+    const maxSteps = mode === 'twoLine' ? 3 : 19
     const closed = new Promise<void>(done => child.once('close', () => done()))
     child.on('error', () => { failed = true })
     child.stdin.on('error', () => { failed = true })
@@ -41,21 +43,21 @@ function run(target?: WindowTarget, progress?: (state: PreflightProgress) => voi
         if ((state === 'waiting' && phase === 'starting') || (state === 'checking' && phase === 'waiting')) {
           phase = state
           progress(state)
-        } else if (state === 'ready' && (mode === 'single' || mode === 'replace') && phase === 'checking' && permit && !execution) {
+        } else if (state === 'ready' && (mode === 'single' || mode === 'replace' || mode === 'insert') && phase === 'checking' && permit && !execution) {
           execution = permit(1, () => {
             child.stdin.end('commit\n')
             return closed // Keep the coordinator occupied through native readback and exit.
           }).catch(() => { failed = true; terminate() })
-        } else if (state.startsWith('ready:') && mode === 'twoLine' && phase === 'checking' && permit) {
+        } else if (state.startsWith('ready:') && (mode === 'twoLine' || mode === 'takeover') && phase === 'checking' && permit) {
           const step = Number(state.slice('ready:'.length))
-          if (step !== lastStep + 1 || step > 3 || pendingStep || execution) {
+          if (step !== lastStep + 1 || step > maxSteps || pendingStep || execution || nextTimer) {
             failed = true; terminate(); return
           }
           let acknowledge!: () => void
           let rejectAcknowledge!: (error: Error) => void
           const acknowledged = new Promise<void>((done, fail) => { acknowledge = done; rejectAcknowledge = fail })
-          pendingStep = { step, resolve: acknowledge, reject: rejectAcknowledge }
           execution = permit(step, async () => {
+            pendingStep = { step, resolve: acknowledge, reject: rejectAcknowledge }
             child.stdin.write('commit:' + step + '\n')
             await acknowledged
           }).then(() => {
@@ -64,9 +66,15 @@ function run(target?: WindowTarget, progress?: (state: PreflightProgress) => voi
             // handshake; otherwise `ready:n+1` is mistaken for a protocol
             // violation even though the previous permit has settled.
             execution = undefined
-            if (step < 3) child.stdin.write('next:' + step + '\n')
+            if (step < maxSteps) {
+              const pacingDelay = mode === 'takeover' && step % 2 === 0 ? 1000 : 0
+              nextTimer = setTimeout(() => {
+                nextTimer = undefined
+                if (!signal?.aborted && !failed && !child.killed) child.stdin.write('next:' + step + '\n')
+              }, pacingDelay)
+            }
           }).catch(() => { failed = true; terminate() })
-        } else if (state.startsWith('step:') && mode === 'twoLine') {
+        } else if (state.startsWith('step:') && (mode === 'twoLine' || mode === 'takeover')) {
           const step = Number(state.slice('step:'.length))
           if (!pendingStep || pendingStep.step !== step || step !== lastStep + 1) {
             failed = true; terminate(); return
@@ -75,11 +83,16 @@ function run(target?: WindowTarget, progress?: (state: PreflightProgress) => voi
           const current = pendingStep
           pendingStep = undefined
           current.resolve()
+          if (mode === 'takeover' && (step % 2 === 0 || step === maxSteps)) {
+            const count = step === maxSteps ? 10 : step / 2
+            progress(`takeoverLine:${count}`)
+          }
         } else { failed = true; terminate(); return }
       }
     })
     child.once('close', async code => {
       signal?.removeEventListener('abort', terminate)
+      clearTimeout(nextTimer)
       if (pendingStep) {
         pendingStep.reject(new Error('Input step ended without readback'))
         pendingStep = undefined
@@ -88,7 +101,7 @@ function run(target?: WindowTarget, progress?: (state: PreflightProgress) => voi
       if (failed || code !== 0 || signal?.aborted) reject(new Error('Preflight unavailable'))
       else resolve(output.trim())
     })
-    const request = target ? { key: target.key, title: target.title, mode } : {}
+    const request = target ? { key: target.key, title: target.title, mode, text } : {}
     child.stdin.write(source + '\n' + JSON.stringify(request) + '\n')
     if (!permit) child.stdin.end()
   })
@@ -96,8 +109,8 @@ function run(target?: WindowTarget, progress?: (state: PreflightProgress) => voi
 
 export const windowsPreflight: PreflightAdapter = {
   async list() { return JSON.parse(await run()) },
-  async check(target, progress, signal, mode, permit) {
-    const result = await run(target, progress, signal, mode, permit)
+  async check(target, progress, signal, mode, permit, text) {
+    const result = await run(target, progress, signal, mode, permit, text)
     return nativePreflightResults.find(value => value === result) ?? 'failed'
   },
 }

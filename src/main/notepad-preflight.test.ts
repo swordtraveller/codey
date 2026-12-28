@@ -14,7 +14,7 @@ function setup() {
   let finish!: (value: PreflightResult) => void
   const adapter = {
     list: vi.fn(async () => [target]),
-    check: vi.fn((_target: typeof target, _progress: (state: PreflightProgress) => void, _signal: AbortSignal, _mode: NotepadMode, _permit?: PermitInput) =>
+    check: vi.fn((_target: typeof target, _progress: (state: PreflightProgress) => void, _signal: AbortSignal, _mode: NotepadMode, _permit?: PermitInput, _text?: string) =>
       new Promise<PreflightResult>(resolve => { finish = resolve })),
   }
   const probe = new NotepadPreflight(adapter, host)
@@ -241,5 +241,99 @@ describe('Notepad fixed-character replacement authorization', () => {
       return 'uncertain'
     })
     expect(await probe.start(conversation, await choose('replace'), 'replace')).toBe('uncertain')
+  })
+})
+
+describe('Notepad short insertion authorization', () => {
+  it('binds a single dispatch to the chosen window and exact text including spaces', async () => {
+    const { probe, adapter, choose, finish } = setup()
+    const id = await choose('insert')
+    const text = ' 试用' + '7'.repeat(28) + ' '
+    const result = probe.start(conversation, id, 'insert', text)
+    const [selected, , , mode, permit, input] = adapter.check.mock.calls[0]
+    expect(selected).toBe(target)
+    expect(mode).toBe('insert')
+    expect(input).toBe(text)
+    const dispatch = vi.fn(async () => {})
+    await permit!(1, dispatch)
+    await expect(permit!(1, dispatch)).rejects.toThrow()
+    await expect(permit!(2, dispatch)).rejects.toThrow()
+    finish('verified')
+    expect(await result).toBe('verified')
+    expect(dispatch).toHaveBeenCalledOnce()
+    expect(await probe.start(conversation, id, 'insert', 'other')).toBe('changed')
+  })
+  it('rejects invalid text and mode mismatches before arming the helper', async () => {
+    const { probe, adapter, choose, host } = setup()
+    for (const text of [undefined, '', 'a'.repeat(33), 'a\nb', '\r', '\t', '\0', '\x85', '\u2028', '\u2029', '\u202e', '\ud800', '😀']) {
+      expect(await probe.start(conversation, await choose('insert'), 'insert', text)).toBe('failed')
+    }
+    expect(await probe.start(conversation, await choose('replace'), 'insert', 'a')).toBe('changed')
+    expect(await probe.start(conversation, await choose('single'), 'single', 'a')).toBe('failed')
+    expect(adapter.check).not.toHaveBeenCalled()
+    expect(host.registerStop).not.toHaveBeenCalled()
+  })
+  it('requires both a permit and final verification, keeping the lock after stop until exit', async () => {
+    const { probe, adapter, choose, finish, host } = setup()
+    adapter.check.mockResolvedValueOnce('tooLong').mockResolvedValueOnce('verified')
+    expect(await probe.start(conversation, await choose('insert'), 'insert', 'a')).toBe('tooLong')
+    expect(await probe.start(conversation, await choose('insert'), 'insert', 'a')).toBe('failed')
+    const id = await choose('insert')
+    const result = probe.start(conversation, id, 'insert', 'a')
+    const permit = adapter.check.mock.calls[2][4]!
+    await permit(1, async () => {})
+    host.registerStop.mock.calls[2][0]()
+    expect(probe.active()).toBe(true)
+    await expect(probe.list(conversation, 'insert')).rejects.toThrow('busy')
+    finish('verified')
+    expect(await result).toBe('uncertain')
+    expect(probe.active()).toBe(false)
+  })
+})
+
+describe('Paced Notepad takeover', () => {
+  it('only accepts 19 ordered permits and a final native readback', async () => {
+    const { probe, adapter, choose, finish } = setup()
+    const result = probe.start(conversation, await choose('takeover'), 'takeover')
+    const permit = adapter.check.mock.calls[0][4]!
+    const send = vi.fn(async () => {})
+    await expect(permit(2, send)).rejects.toThrow()
+    for (let step = 1; step <= 19; step++) await permit(step, send)
+    await expect(permit(19, send)).rejects.toThrow()
+    await expect(permit(20, send)).rejects.toThrow()
+    finish('verified')
+    expect(await result).toBe('verified')
+    expect(send).toHaveBeenCalledTimes(19)
+  })
+  it('revokes the next line after a shortcut stop and retains the lock until helper exit', async () => {
+    const { probe, adapter, choose, finish, host } = setup()
+    const id = await choose('takeover')
+    const result = probe.start(conversation, id, 'takeover')
+    const [, progress, signal, , permit] = adapter.check.mock.calls[0]
+    const send = vi.fn(async () => {})
+    for (let step = 1; step <= 6; step++) await permit!(step, send)
+    progress('takeoverLine:3')
+    host.registerStop.mock.calls[0][0]()
+    expect(signal.aborted).toBe(true)
+    expect(probe.active()).toBe(true)
+    progress('takeoverLine:4')
+    expect(host.send.mock.calls).toEqual([[id, 'takeoverLine:3']])
+    await expect(permit!(7, send)).rejects.toThrow()
+    expect(send).toHaveBeenCalledTimes(6)
+    finish('verified')
+    expect(await result).toBe('stopped')
+    expect(probe.active()).toBe(false)
+  })
+  it('never promotes an incomplete sequence or unacknowledged stop to a known result', async () => {
+    const { probe, adapter, choose, finish } = setup()
+    const partial = probe.start(conversation, await choose('takeover'), 'takeover')
+    await adapter.check.mock.calls[0][4]!(1, async () => {})
+    finish('verified')
+    expect(await partial).toBe('uncertain')
+    const id = await choose('takeover')
+    const stopped = probe.start(conversation, id, 'takeover')
+    await expect(adapter.check.mock.calls[1][4]!(1, async () => { probe.stop(id) })).rejects.toThrow('revoked')
+    finish('stopped')
+    expect(await stopped).toBe('uncertain')
   })
 })

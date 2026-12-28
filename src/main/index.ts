@@ -99,6 +99,8 @@ import { getFrontendServer, onFrontendServerEnded, stopAllFrontendServers } from
 import { ObservationUnavailableError, WindowObserver, type Observe } from './window-observer'
 import { NotepadPreflight } from './notepad-preflight'
 import { windowsPreflight } from './windows-preflight'
+import { ExternalEditorControl } from './external-editor-control'
+import { windowsExternalControlAdapter } from './windows-external-native'
 import { ControlPractice } from './control-practice'
 import type { NotepadMode } from '../shared/notepad-preflight'
 import type { PracticeMode } from '../shared/control-practice'
@@ -217,8 +219,16 @@ const preflight = new NotepadPreflight(windowsPreflight, {
     }
   },
 })
+const externalEditor = new ExternalEditorControl(() => windowsObservation.list(), windowsExternalControlAdapter, {
+  ...controlHost,
+  send: (id, state) => {
+    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+      mainWindow.webContents.send('external-editor:progress', id, state)
+    }
+  },
+})
 function controlActive(key?: string): boolean {
-  return practice.active(key) || preflight.active(key)
+  return practice.active(key) || preflight.active(key) || externalEditor.active(key)
 }
 const practice = new ControlPractice({
   ...controlHost,
@@ -341,7 +351,7 @@ function ensureAllIdle(): void {
 function ensureProjectIdle(projectId: string): void {
   if (modelConfigurationSaving) throw new Error('Model configuration is being saved')
   const busy = [...conversationStates.entries()].some(([key, state]) => key.startsWith(`${projectId}:`) && state !== 'idle')
-  if (busy || practice.activeInProject(projectId) || preflight.activeInProject(projectId)) throw new Error('The project must be idle')
+  if (busy || practice.activeInProject(projectId) || preflight.activeInProject(projectId) || externalEditor.activeInProject(projectId)) throw new Error('The project must be idle')
 }
 
 
@@ -1203,6 +1213,7 @@ function createMainWindow(): void {
     observer.revoke()
     practice.detach()
     preflight.detach()
+    externalEditor.detach()
   }
   window.on('blur', () => practice.interrupt())
   window.webContents.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => {
@@ -1747,11 +1758,19 @@ app.whenReady().then(async () => {
   }
   ipcMain.handle('preflight:list', (event, projectId: string, conversationId: string, mode: NotepadMode) =>
     preflight.list(requireControl(event, projectId, conversationId), mode))
-  ipcMain.handle('preflight:start', (event, projectId: string, conversationId: string, id: string, mode: NotepadMode) =>
-    preflight.start(requireControl(event, projectId, conversationId), id, mode))
+  ipcMain.handle('preflight:start', (event, projectId: string, conversationId: string, id: string, mode: NotepadMode, text?: string) =>
+    preflight.start(requireControl(event, projectId, conversationId), id, mode, text))
   ipcMain.handle('preflight:stop', (event, id: string) => {
     requireMainFrame(event)
     if (typeof id === 'string') preflight.stop(id)
+  })
+  ipcMain.handle('external-editor:list', (event, projectId: string, conversationId: string) =>
+    externalEditor.list(requireControl(event, projectId, conversationId)))
+  ipcMain.handle('external-editor:start', (event, projectId: string, conversationId: string, id: string, text: string) =>
+    externalEditor.start(requireControl(event, projectId, conversationId), id, text))
+  ipcMain.handle('external-editor:stop', (event, id: string) => {
+    requireMainFrame(event)
+    if (typeof id === 'string') externalEditor.stop(id)
   })
   ipcMain.handle('practice:authorize', (event, projectId: string, conversationId: string, mode: PracticeMode) => {
     return practice.authorize(requireControl(event, projectId, conversationId), String(event.sender.id), mode)

@@ -5,8 +5,12 @@ const project = fileURLToPath(new URL('../', import.meta.url))
 // Keep this list focused on user flows. The full suite remains available via pnpm test.
 const suites = [
   'src/main/computer-use-coordinator.test.ts',
+  'src/main/external-control-session.test.ts',
+  'src/main/external-editor-control.test.ts',
+  'src/main/windows-external-control.test.ts',
   'src/main/control-practice.test.ts',
   'src/main/notepad-preflight.test.ts',
+  'src/main/windows-preflight.test.ts',
   'tests/workspace.test.ts',
   'tests/workspace-immediate.test.ts',
   'tests/workspace-pagination.test.ts',
