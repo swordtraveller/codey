@@ -5,7 +5,9 @@ type Translate = (key: string, options?: Record<string, unknown>) => string
 
 function formatDuration(turn: ConversationTurnRecord, t: Translate): string {
   if (turn.endedAt === undefined) return t('turnDurationUnknown')
-  const elapsed = Math.floor(Math.max(0, turn.endedAt - turn.startedAt) / 1000)
+  const elapsedMs = Math.max(0, turn.endedAt - turn.startedAt)
+  if (elapsedMs > 0 && elapsedMs < 1000) return t('turnUnderOneSecond')
+  const elapsed = Math.floor(elapsedMs / 1000)
   const hours = Math.floor(elapsed / 3600)
   const minutes = Math.floor(elapsed / 60) % 60
   const seconds = elapsed % 60

@@ -28,6 +28,11 @@ describe('completed turn status', () => {
     expect(status.exactUsage).toBe(`Token 用量 ${(28_000_000).toLocaleString()}`)
     expect(formatTurnStatus(normal, i18n.getFixedT('en')).summary).toBe('Token usage 28M · Time taken 2 min · Completed normally')
   })
+  it('shows completed sub-second turns without rounding them down to zero', () => {
+    const turn = { ...normal, startedAt: 10_000, endedAt: 10_700 }
+    expect(formatTurnStatus(turn, zh).summary).toBe('Token 用量 28M · 用时 不足 1 秒 · 正常结束')
+    expect(formatTurnStatus(turn, i18n.getFixedT('en')).summary).toBe('Token usage 28M · Time taken under 1 sec · Completed normally')
+  })
   it('prioritizes user stop over a simultaneous timeout', () => {
     const stopped = { ...normal, ...turnOutcome(true, 'timeout'), endedAt: 73_999, tokenUsage: { totalTokens: 18_000_000, partial: false } }
     const status = formatTurnStatus(stopped, zh)
@@ -49,6 +54,6 @@ describe('completed turn status', () => {
     expect(formatTurnStatus({ ...normal, endedAt: 3_663_000, tokenUsage: { totalTokens: 1239, partial: true } }, zh).summary)
       .toBe('Token 用量至少 1.23K · 用时 1 小时 1 分 2 秒 · 正常结束')
     expect(formatTurnStatus({ ...normal, endedAt: 1_100, tokenUsage: { totalTokens: 0, partial: false } }, zh).summary)
-      .toBe('Token 用量 0 · 用时 0 秒 · 正常结束')
+      .toBe('Token 用量 0 · 用时 不足 1 秒 · 正常结束')
   })
 })

@@ -337,7 +337,15 @@ async function requestCompletionAttempt(
     traceId: runtime?.traceId ?? 'unknown', scope: 'agent', phase: 'request-body-serialize',
     projectId: runtime?.projectId, conversationId: runtime?.conversationId,
     durationMs: performance.now() - serializeStartedAt,
-    data: { bodyBytes: Buffer.byteLength(requestBodyJson, 'utf8'), messageCount: providerMessages.length, toolCount: tools.length },
+    data: {
+      bodyBytes: Buffer.byteLength(requestBodyJson, 'utf8'), messageCount: providerMessages.length, toolCount: tools.length,
+      // Shape-only diagnostics: never record message text, titles, URLs, or image payloads.
+      textChars: providerMessages.reduce((total, message) => total + (typeof message.content === 'string'
+        ? message.content.length
+        : Array.isArray(message.content) ? message.content.reduce((sum, part) => sum + (typeof part === 'object' && part !== null && 'text' in part && typeof part.text === 'string' ? part.text.length : 0), 0) : 0), 0),
+      imageParts: providerMessages.reduce((total, message) => total + (Array.isArray(message.content)
+        ? message.content.filter(part => typeof part === 'object' && part !== null && 'type' in part && part.type === 'image_url').length : 0), 0),
+    },
   })
   log.debug('model.request', modelRequestSummary(config, messages, tools))
 
