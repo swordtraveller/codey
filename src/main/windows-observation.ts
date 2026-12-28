@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process'
 import { join } from 'node:path'
 import { nativeImage } from 'electron'
-import { createImageAttachment } from './screenshot'
+import { encodeScreenshot } from './screenshot'
 import type { WindowAdapter, WindowTarget } from './window-observer'
 import script from './observe-window.ps1?raw'
 
@@ -26,10 +26,14 @@ function run<T>(key?: string, signal?: AbortSignal): Promise<T> {
 export const windowsObservation: WindowAdapter = {
   list: () => run<WindowTarget[]>(),
   async read(key, signal) {
-    const { title, controls, png } = await run<{ title: string; controls: string; png: string }>(key, signal)
+    const { title, controls, png, screenshotMs, accessibilityMs, controlCount } = await run<{
+      title: string; controls: string; png: string; screenshotMs: number; accessibilityMs: number; controlCount: number
+    }>(key, signal)
     signal.throwIfAborted()
     const image = nativeImage.createFromBuffer(Buffer.from(png, 'base64'))
     if (image.isEmpty()) throw new Error('Empty window capture')
-    return { title, controls, image: createImageAttachment(image) }
+    const { attachment, width, height, imageBytes } = encodeScreenshot(image)
+    return { title, controls, image: attachment,
+      capture: { screenshotMs, accessibilityMs, controlCount, width, height, imageBytes } }
   },
 }

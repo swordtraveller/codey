@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto'
 import type { ImageAttachment } from '../shared/image-attachments'
-import type { WindowChoice } from '../shared/observation'
+import type { CaptureMetrics, WindowChoice } from '../shared/observation'
 
 export type WindowTarget = { key: string; title: string; app: string; pid: number }
-export type WindowObservation = { title: string; controls: string; image: ImageAttachment }
+export type WindowObservation = { title: string; controls: string; image: ImageAttachment; capture?: CaptureMetrics }
+export class ObservationUnavailableError extends Error {}
 export type Observe = (signal: AbortSignal) => Promise<WindowObservation>
 export type WindowAdapter = {
   list(): Promise<WindowTarget[]>
@@ -27,12 +28,18 @@ export class WindowObserver {
     })
   }
 
-  authorize(conversation: string, choice: string): string {
+  authorize(conversation: string, choice: string, replaceId?: string): string {
     const target = this.choices.get(choice)
-    if (!target || this.grant) throw new Error('Select an available window first')
+    const previous = this.grant
+    // Replacement must be explicit, atomic and limited to this paused grant.
+    if (!target || previous?.id !== replaceId || (previous &&
+      (!previous.unavailable || previous.conversation !== conversation))) {
+      throw new Error('Select an available window first')
+    }
     this.choices.clear()
     const id = randomUUID()
     this.grant = { id, target, conversation, controller: new AbortController() }
+    previous?.controller.abort()
     return id
   }
 
@@ -60,14 +67,15 @@ export class WindowObserver {
         combined.throwIfAborted()
         // Keep the mode locked after losing a target. Never retry a potentially
         // recycled handle, switch windows or silently enable development tools.
-        if (grant.unavailable) throw new Error('Window must be reauthorized')
+        if (grant.unavailable) throw new ObservationUnavailableError('Window must be reauthorized')
         try {
           const result = await this.adapter.read(grant.target.key, combined)
           combined.throwIfAborted()
           return result
-        } catch (error) {
-          if (!combined.aborted) grant.unavailable = true
-          throw error
+        } catch {
+          combined.throwIfAborted()
+          grant.unavailable = true
+          throw new ObservationUnavailableError('Window unavailable')
         }
       },
     }

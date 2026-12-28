@@ -1220,6 +1220,7 @@ h1 {
 
 .observation-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 10px;
   width: min(calc(100% - 64px), 760px);
@@ -1233,7 +1234,7 @@ h1 {
 }
 
 .observation-bar bdi {
-  flex: 1;
+  flex: 1 1 140px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

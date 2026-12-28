@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { turnTokenUsage } from '../src/shared/conversation-turn'
-import type { RunEventPayload, TaskRunEvent } from '../src/shared/task-run'
+import { observationModelMs, turnTokenUsage } from '../src/shared/conversation-turn'
+import { isTaskRunEvent, type RunEventPayload, type TaskRunEvent } from '../src/shared/task-run'
 import { turnDiagnostics } from '../src/shared/turn-diagnostics'
 
 function journal(...events: RunEventPayload[]): TaskRunEvent[] {
@@ -13,6 +13,20 @@ const call = { type: 'model-call', model: 'm', requestIndex: 0, callId: 'call', 
 const tool = { type: 'tool-call', name: 'file_read', toolCallId: 'reused', phase: 'started' } as const
 
 describe('turn diagnostics', () => {
+  it('distinguishes no model requests on pause from missing provider usage', () => {
+    const events = journal(start, { type: 'run-finished', status: 'observationPaused' })
+    expect(events.every(isTaskRunEvent)).toBe(true)
+    expect(turnTokenUsage(events, 'run', true)).toEqual({ totalTokens: 0, partial: false })
+    expect(turnTokenUsage(events, 'run')).toBeUndefined()
+    expect(turnTokenUsage(journal(start, call), 'run', true)).toBeUndefined()
+    const header = turnDiagnostics(events, 'run')!.header.join('\n')
+    expect(header).toContain('"state":"observationPaused"')
+    expect(header.match(/"totalTokens":0/g)).toHaveLength(2)
+    expect(observationModelMs(events, 'run')).toBe(0)
+    expect(observationModelMs(journal(start, call), 'run')).toBeUndefined()
+    expect(observationModelMs(journal(start, { ...call, phase: 'started' },
+      { ...call, phase: 'failed', durationMs: 15 }, { ...call, callId: 'retry', durationMs: 200 }), 'run')).toBe(215)
+  })
   it('separates logical requests, attempts and audits, and reconciles incomplete usage across overlapping agents', () => {
     const events = journal(
       { ...start, agentId: 'p', tokenLimit: 1000 },

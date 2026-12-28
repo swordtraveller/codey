@@ -75,6 +75,10 @@ export function cropScreenshot(image: NativeImage, selection: ScreenshotSelectio
 }
 
 export function createImageAttachment(image: NativeImage): ImageAttachment {
+  return encodeScreenshot(image).attachment
+}
+
+export function encodeScreenshot(image: NativeImage) {
   let encoded = image.toPNG()
   let mediaType: ImageMediaType = 'image/png'
   let extension = 'png'
@@ -97,12 +101,13 @@ export function createImageAttachment(image: NativeImage): ImageAttachment {
   }
 
   const timestamp = new Date().toISOString().replace(/[:.]/g, '-')
-  return {
+  const attachment: ImageAttachment = {
     id: randomUUID(),
     name: `screenshot-${timestamp}.${extension}`,
     mediaType,
     dataUrl: `data:${mediaType};base64,${encoded.toString('base64')}`,
   }
+  return { attachment, ...resized.getSize(), imageBytes: encoded.length }
 }
 
 export function copyImageToClipboard(image: NativeImage): void {

@@ -15,7 +15,7 @@ export type TaskRunAcceptanceReview = Readonly<{
 }>
 
 /** Run is an execution attempt; a normal end does not assert that the user's goal was verified. */
-export type TaskRunStatus = 'running' | 'normal' | 'failed' | 'stopped'
+export type TaskRunStatus = 'running' | 'normal' | 'failed' | 'stopped' | 'observationPaused'
 export type RunEventPayload = { agentId?: string } & (
   | { type: 'subagent'; agentId: string; parentAgentId: string; toolCallId: string; index: number; state: AgentState; report?: string; previewTruncated?: boolean; error?: string; taskId?: string; reportId?: string; artifactId?: string; acceptanceReview?: TaskRunAcceptanceReview; acceptanceRetrying?: boolean }
   | { type: 'task'; taskId: string; parentTaskId?: string; label?: string; state: TaskState; attempt: number; artifactIds: readonly string[]; error?: string; report?: string }
@@ -105,7 +105,7 @@ export function isTaskRunEvent(value: unknown): value is TaskRunEvent {
       && (event.confidence === undefined || (typeof event.confidence === 'number' && Number.isFinite(event.confidence)))
       && optionalText('validationStatus')
     case 'run-started': return text('userMessageId') && text('taskId') && optionalText('continuedFromRunId') && optionalCount('tokenLimit')
-    case 'run-finished': return ['normal', 'failed', 'stopped'].includes(String(event.status)) && optionalText('error')
+    case 'run-finished': return ['normal', 'failed', 'stopped', 'observationPaused'].includes(String(event.status)) && optionalText('error')
     case 'model-call': return text('callId') && text('model') && Number.isInteger(event.requestIndex)
       && ['started', 'finished', 'failed'].includes(String(event.phase)) && optionalText('reason') && optionalText('provider')
       && optionalText('modelName') && optionalText('modelLabel') && optionalText('modelId') && optionalText('providerId')

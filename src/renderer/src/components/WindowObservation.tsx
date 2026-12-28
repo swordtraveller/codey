@@ -5,12 +5,13 @@ import type { ObservationStatus, WindowChoice } from '../../../shared/observatio
 
 export type ObservationGrant = { id: string; label: string; conversationKey: string }
 
-export function ObservationBar({ grant, stop }: { grant: ObservationGrant; stop: () => void }): React.JSX.Element {
+export function ObservationBar({ grant, status, reselect, stop }: {
+  grant: ObservationGrant
+  status?: ObservationStatus
+  reselect?: () => void
+  stop: () => void
+}): React.JSX.Element {
   const { t } = useTranslation()
-  const [status, setStatus] = useState<ObservationStatus>()
-  useEffect(() => window.codey.onObservationStatus(next => {
-    if (next.id === grant.id) setStatus(next)
-  }), [grant.id])
   const title = status && !status.unavailable ? status.title : grant.label
   return (
     <div className="observation-bar" role="status">
@@ -19,6 +20,7 @@ export function ObservationBar({ grant, stop }: { grant: ObservationGrant; stop:
       <span>{status?.unavailable ? t('observationLost') : status
         ? `${new Date(status.capturedAt).toLocaleTimeString()} · ${t(status.hasControls ? 'observationBoth' : 'observationPixels')}`
         : t('observationNext')}</span>
+      {status?.unavailable && <Button size="small" disabled={!reselect} onClick={reselect}>{t('observationReselect')}</Button>}
       <Button size="small" onClick={stop}>{t('observationStop')}</Button>
     </div>
   )
@@ -28,10 +30,11 @@ type PickerProps = {
   projectId: string
   conversationId: string
   supported: boolean
+  replaceId?: string
   onClose: (grant?: ObservationGrant) => void
 }
 
-export function ObservationPicker({ projectId, conversationId, supported, onClose }: PickerProps): React.JSX.Element {
+export function ObservationPicker({ projectId, conversationId, supported, replaceId, onClose }: PickerProps): React.JSX.Element {
   const { t } = useTranslation()
   const [choices, setChoices] = useState<WindowChoice[]>()
   const [selected, setSelected] = useState('')
@@ -55,7 +58,7 @@ export function ObservationPicker({ projectId, conversationId, supported, onClos
     if (!choice || pending || !supported) return
     setPending(true)
     try {
-      const id = await window.codey.authorizeObservation(projectId, conversationId, choice.id)
+      const id = await window.codey.authorizeObservation(projectId, conversationId, choice.id, replaceId)
       onClose({ id, label: choice.label, conversationKey: `${projectId}:${conversationId}` })
     } catch {
       setPending(false)

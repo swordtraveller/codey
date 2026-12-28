@@ -238,8 +238,8 @@ contextBridge.exposeInMainWorld(
       ipcRenderer.invoke('development:send', projectId, conversationId, content, images, attachments, traceId, continueFromMessageId, observationId),
     windowObservationSupported: process.platform === 'win32',
     listObservationWindows: () => ipcRenderer.invoke('observation:list'),
-    authorizeObservation: (projectId: string, conversationId: string, choice: string) =>
-      ipcRenderer.invoke('observation:authorize', projectId, conversationId, choice),
+    authorizeObservation: (projectId: string, conversationId: string, choice: string, replaceId?: string) =>
+      ipcRenderer.invoke('observation:authorize', projectId, conversationId, choice, replaceId),
     revokeObservation: (id: string) => ipcRenderer.invoke('observation:revoke', id),
     onObservationStatus: (listener: (status: ObservationStatus) => void) => {
       const handler = (_event: Electron.IpcRendererEvent, status: ObservationStatus) => listener(status)

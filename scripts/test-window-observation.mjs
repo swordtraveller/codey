@@ -59,6 +59,8 @@ try {
   const target = run().find(item => item.pid === fixture.pid && item.key.startsWith(`${handle}:`))
   assert.ok(target, 'Fixture not available')
   const first = run(target.key)
+  assert.ok(Number.isInteger(first.controlCount) && first.controlCount > 0)
+  for (const ms of [first.screenshotMs, first.accessibilityMs]) assert.ok(Number.isInteger(ms) && ms >= 0)
   assert.ok(first.controls.includes('验收1'), 'Missing original text')
   assert.ok(!first.controls.includes('excluded-password'), 'Password value must not be read')
   assert.ok(first.png.startsWith('iVBORw0KGgo'), 'Missing PNG')

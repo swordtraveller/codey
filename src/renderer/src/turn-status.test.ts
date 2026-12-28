@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { turnOutcome } from '../../shared/conversation-turn'
 import type { ConversationTurnRecord } from '../../shared/types'
 import i18n from './i18n'
-import { formatTurnStatus } from './turn-status'
+import { formatTurnStatus, observationDetails } from './turn-status'
 
 const zh = i18n.getFixedT('zh-CN')
 const normal: ConversationTurnRecord = {
@@ -10,6 +10,18 @@ const normal: ConversationTurnRecord = {
 }
 
 describe('completed turn status', () => {
+  it('shows a localized observation pause without masking real errors or user cancellation', () => {
+    const paused = { ...normal, ...turnOutcome(false, undefined, true), tokenUsage: { totalTokens: 0, partial: false },
+      observation: { captureMs: 1100, modelMs: 0 } }
+    const status = formatTurnStatus(paused, zh)
+    expect(status.summary).toBe('Token 用量 0（未调用模型） · 用时 2 分钟 · 观察已暂停')
+    expect(status.errorDetails).toBeUndefined()
+    expect(observationDetails(paused, zh)).toContain('窗口采集：1100 毫秒')
+    expect(formatTurnStatus(paused, i18n.getFixedT('en')).result).toBe('Observation paused')
+    expect(turnOutcome(true, undefined, true).result).toBe('stopped')
+    expect(turnOutcome(false, 'timeout', true).result).toBe('timeout')
+    expect(observationDetails(normal, zh)).toBeUndefined()
+  })
   it('displays compact totals and omits zero units in both languages', () => {
     const status = formatTurnStatus(normal, zh)
     expect(status.summary).toBe('Token 用量 28M · 用时 2 分钟 · 正常结束')

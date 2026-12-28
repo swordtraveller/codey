@@ -90,13 +90,14 @@ public static class WindowReader {
             }
         }
     }
-    static void Walk(AutomationElement node, int depth, Stopwatch clock, StringBuilder text, ref int remaining) {
+    static void Walk(AutomationElement node, int depth, Stopwatch clock, StringBuilder text, ref int remaining, ref int count) {
         if (depth > 24 || remaining-- <= 0 || clock.ElapsedMilliseconds > 2200) return;
         try {
             if (node.Current.IsPassword || node.Current.IsOffscreen) return;
             var type = node.Current.ControlType;
             string name = node.Current.Name ?? "";
             text.Append(type.ProgrammaticName.Substring(12)).Append(": ").AppendLine(name.Substring(0, Math.Min(name.Length, 512)));
+            count++;
             if (type == ControlType.Document || type == ControlType.Edit) {
                 object pattern;
                 if (node.TryGetCurrentPattern(TextPattern.Pattern, out pattern)) {
@@ -113,7 +114,7 @@ public static class WindowReader {
             var walker = TreeWalker.ControlViewWalker;
             var child = walker.GetFirstChild(node);
             while (child != null && remaining > 0 && text.Length < 12000 && clock.ElapsedMilliseconds <= 2200) {
-                Walk(child, depth+1, clock, text, ref remaining);
+                Walk(child, depth+1, clock, text, ref remaining, ref count);
                 child = walker.GetNextSibling(child);
             }
         } catch (Exception) { /* UIA providers may not expose every subtree. */ }
@@ -122,14 +123,19 @@ public static class WindowReader {
         SetThreadDpiAwarenessContext(new IntPtr(-4));
         var window = new IntPtr(long.Parse(key.Split(':')[0]));
         Check(window, key);
+        var clock = Stopwatch.StartNew();
         string png = Screenshot(window);
+        long screenshotMs = clock.ElapsedMilliseconds;
         Check(window, key);
         var text = new StringBuilder();
-        int remaining = 300;
-        try { Walk(AutomationElement.FromHandle(window), 0, Stopwatch.StartNew(), text, ref remaining); }
+        int remaining = 300, count = 0;
+        clock.Restart();
+        try { Walk(AutomationElement.FromHandle(window), 0, clock, text, ref remaining, ref count); }
         catch (Exception) { /* Screenshot-only target. */ }
+        long accessibilityMs = clock.ElapsedMilliseconds;
         var target = Check(window, key);
-        return new { title = target.title, controls = text.ToString(), png = png };
+        return new { title = target.title, controls = text.ToString(), png = png,
+            screenshotMs = screenshotMs, accessibilityMs = accessibilityMs, controlCount = count };
     }
 }
 "@

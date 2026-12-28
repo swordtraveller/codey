@@ -68,6 +68,7 @@ import { getSettingsChanges } from './settings-changes'
 import { SkillsSettingsPanel } from './components/SkillsSettingsPanel'
 import { KnowledgeBaseSettingsPanel } from './components/KnowledgeBaseSettingsPanel'
 import { AppPreferencesPanel } from './components/AppPreferencesPanel'
+import type { ObservationStatus } from '../../shared/observation'
 import { ObservationBar, ObservationPicker, type ObservationGrant } from './components/WindowObservation'
 import { Composer } from './components/Composer'
 import { useConversationRuntime } from './hooks/useConversationRuntime'
@@ -335,6 +336,15 @@ export function App(): React.JSX.Element {
   const [pickerKey, setPickerKey] = useState<string>()
   const [grant, setGrant] = useState<ObservationGrant>()
   const observation = grant?.conversationKey === activeConversationKey ? grant : undefined
+  const [lastObservation, setLastObservation] = useState<ObservationStatus>()
+  const observationStatus = lastObservation?.id === observation?.id ? lastObservation : undefined
+  useLayoutEffect(() => {
+    setLastObservation(undefined)
+    if (!observation) return
+    return window.codey.onObservationStatus(next => {
+      if (next.id === observation.id) setLastObservation(next)
+    })
+  }, [observation])
   useEffect(() => {
     setPickerKey(undefined)
     setGrant(current => current?.conversationKey === activeConversationKey ? current : undefined)
@@ -391,7 +401,7 @@ export function App(): React.JSX.Element {
       effectiveModelConfig.modelMaxContext,
     ))
   const modelIssue = activeProject && activeConversation ? modelReadinessIssue(config, activeProject, activeConversation) : null
-  const canSend = Boolean(!modelIssue && messageHistory.loaded && configured && activeProject?.folders.length && activeConversation && !interactionLocked && !conversationContextConfigInvalid)
+  const canSend = Boolean(!observationStatus?.unavailable && !modelIssue && messageHistory.loaded && configured && activeProject?.folders.length && activeConversation && !interactionLocked && !conversationContextConfigInvalid)
   const queueEnabled = Boolean(!observation && !modelIssue && messageHistory.loaded && configured && activeProject?.folders.length && activeConversation && conversationWorking && !conversationContextConfigInvalid)
   const lastUserMessage = activeConversation
     ? [...activeConversation.messages].reverse().find((message) => message.role === 'user')
@@ -1316,7 +1326,7 @@ export function App(): React.JSX.Element {
           if (updatedUserMessage?.id) updateTurnUserMessage(conversationKey, updatedUserMessage.id)
           replaceProject(result.project)
         }
-        finishTurn(conversationKey, turnOutcome(result.stopped, result.error))
+        finishTurn(conversationKey, turnOutcome(result.stopped, result.error, result.observationPaused))
         if (result.error && conversationKey === activeConversationKeyRef.current) {
           const files = result.writtenFiles.length
             ? t('filesWritten', { count: result.writtenFiles.length })
@@ -1775,6 +1785,7 @@ export function App(): React.JSX.Element {
           {modelIssue && <p className="composer-error" role="alert">{t(modelIssue)}</p>}
           {pickerKey && pickerKey === activeConversationKey && activeProject && activeConversation && (
             <ObservationPicker
+              replaceId={observation?.id}
               projectId={activeProject.id}
               conversationId={activeConversation.id}
               supported={Boolean(effectiveModelConfig?.supportsImageInput)}
@@ -1784,12 +1795,15 @@ export function App(): React.JSX.Element {
                   void window.codey.revokeObservation(next.id)
                   return
                 }
+                if (!next && observation) return
                 setGrant(next)
                 setError(next ? '' : t('observationDenied'))
               }}
             />
           )}
-          {observation && <ObservationBar key={observation.id} grant={observation} stop={() => setGrant(undefined)} />}
+          {observation && <ObservationBar grant={observation} status={observationStatus}
+            reselect={interactionLocked ? undefined : () => setPickerKey(activeConversationKey)}
+            stop={() => setGrant(undefined)} />}
           <Composer
             onObserve={window.codey.windowObservationSupported && !observation && !activeQueue.length
               ? () => setPickerKey(activeConversationKey) : undefined}

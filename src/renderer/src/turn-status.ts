@@ -24,10 +24,24 @@ function errorSummary(error: string | undefined, t: Translate): string {
   return characters.length > 60 ? `${characters.slice(0, 60).join('')}…` : firstLine
 }
 
+export function observationDetails(turn: ConversationTurnRecord, t: Translate): string | undefined {
+  const metrics = turn.observation
+  if (!metrics) return undefined
+  return [
+    turn.result === 'observationPaused' && t('observationLost'),
+    t('observationCaptureTime', { captureMs: metrics.captureMs }),
+    metrics.capture && t('observationCaptureDetails', metrics.capture),
+    metrics.modelMs !== undefined && t('observationModelTime', { ms: metrics.modelMs }),
+    metrics.estimatedTokens && t('observationTokenDetails', metrics.estimatedTokens),
+  ].filter(Boolean).join('\n')
+}
+
 export function formatTurnStatus(turn: ConversationTurnRecord, t: Translate) {
   const duration = formatDuration(turn, t)
   const { tokenUsage } = turn
-  const usageLabel = (tokens: string) => t(tokenUsage?.partial ? 'turnTokensPartial' : 'turnTokens', { tokens })
+  const usageLabel = (tokens: string) => turn.result === 'observationPaused' && tokenUsage?.totalTokens === 0
+    ? t('turnTokensNoRequest')
+    : t(tokenUsage?.partial ? 'turnTokensPartial' : 'turnTokens', { tokens })
   const usage = tokenUsage
     ? usageLabel(formatCompactTokens(tokenUsage.totalTokens, tokenUsage.partial ? 'down' : 'nearest'))
     : t('turnTokensUnknown')

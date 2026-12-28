@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { WindowObserver, type WindowObservation } from '../src/main/window-observer'
+import { ObservationUnavailableError, WindowObserver, type WindowObservation } from '../src/main/window-observer'
 
 const target = { key: 'private-handle', title: 'Demo', app: 'Editor', pid: 12 }
 const frame: WindowObservation = {
@@ -38,10 +38,45 @@ describe('single window authorization', () => {
     read.mockResolvedValueOnce({ ...frame, controls: 'new' })
     expect((await bound.read(signal)).controls).toBe('new')
     read.mockRejectedValueOnce(new Error('closed'))
-    await expect(bound.read(signal)).rejects.toThrow('closed')
+    await expect(bound.read(signal)).rejects.toThrow(ObservationUnavailableError)
     expect(observer.active('a')).toBe(true)
     await expect(observer.bind('a', id)!.read(signal)).rejects.toThrow('reauthorized')
     expect(read.mock.calls.map(call => call[0])).toEqual(Array(3).fill(target.key))
+  })
+
+  it('does not capture on picker dismissal and invalidates pending choices on teardown', async () => {
+    const { observer, read } = setup()
+    const [choice] = await observer.list()
+    expect(observer.active('a')).toBe(false)
+    observer.revoke()
+    expect(() => observer.authorize('a', choice.id)).toThrow()
+    expect(read).not.toHaveBeenCalled()
+  })
+
+  it('replaces only the matching paused grant and retains the lock on cancellation or rejection', async () => {
+    const { observer, read } = setup()
+    const id = observer.authorize('a', (await observer.list())[0].id)
+    const bound = observer.bind('a', id)!
+    const [choice] = await observer.list()
+    expect(() => observer.authorize('a', choice.id, id)).toThrow()
+    read.mockRejectedValueOnce(new Error('closed'))
+    await expect(bound.read(signal)).rejects.toThrow(ObservationUnavailableError)
+    const [next] = await observer.list()
+    expect(() => observer.authorize('a', choice.id, id)).toThrow()
+    expect(() => observer.authorize('a', next.id)).toThrow()
+    expect(() => observer.authorize('b', next.id, id)).toThrow()
+    expect(() => observer.authorize('a', next.id, 'stale')).toThrow()
+    expect(observer.active('a')).toBe(true)
+    await expect(bound.read(signal)).rejects.toThrow(ObservationUnavailableError)
+    const replacement = observer.authorize('a', next.id, id)
+    expect(bound.signal.aborted).toBe(true)
+    expect(observer.bind('a', id)).toBeUndefined()
+    observer.revoke(id)
+    expect(read).toHaveBeenCalledTimes(1)
+    expect(await observer.bind('a', replacement)!.read(signal)).toEqual(frame)
+    observer.revoke()
+    expect(observer.active('a')).toBe(false)
+    expect(observer.bind('a', replacement)).toBeUndefined()
   })
 
   it('cancels just the current turn without revoking the observation grant', async () => {

@@ -1,5 +1,7 @@
 import { parentPort, workerData } from 'node:worker_threads'
 import { performance } from 'node:perf_hooks'
+import { estimatedImageTokens } from '../shared/image-attachments'
+import { countContextTokens, sumContextMessageTokens } from './context-utils'
 import { manageContext } from './context'
 import { buildContextDebugSnapshot } from './context-snapshot'
 import { collectContextDiagnostics } from './context-diagnostics'
@@ -24,7 +26,15 @@ parentPort!.on('message', ({ id, input }: ContextWorkerRequest) => {
       input.modelConfig, input.contextConfig, input.runtime))
     const snapshot = input.snapshot && measure('context-snapshot-build', () => buildContextDebugSnapshot(
       managed, input.contextConfig, input.snapshot!.requestId, input.snapshot!.roundId, input.snapshot!.roundCount))
-    const response: ContextWorkerResponse = { id, ok: true, output: { managed, snapshot, timings } }
+    // Estimate components independently, without changing budgeting or provider usage.
+    const observationTokens = input.observationControls === undefined ? undefined : {
+      controls: input.observationControls ? countContextTokens(input.observationControls) : 0,
+      history: sumContextMessageTokens(managed.messages.filter(message =>
+        message.role !== 'system' && message.id !== input.runtime?.latestUserMessageId)),
+      imageBudget: estimatedImageTokens,
+      totalInput: managed.metrics.compressedTokens,
+    }
+    const response: ContextWorkerResponse = { id, ok: true, output: { managed, snapshot, timings, observationTokens } }
     parentPort!.postMessage(response)
   } catch (error) {
     const response: ContextWorkerResponse = { id, ok: false, error: error instanceof Error ? error.message : String(error) }

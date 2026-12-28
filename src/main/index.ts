@@ -58,7 +58,7 @@ import {
 } from '../shared/development-progress'
 import { buildAgentContext, develop, createAgentSystemMessage } from './agent'
 import { turnDiagnostics } from '../shared/turn-diagnostics'
-import { turnOutcome, turnTokenUsage } from '../shared/conversation-turn'
+import { observationModelMs, turnOutcome, turnTokenUsage } from '../shared/conversation-turn'
 import { TaskRunJournal } from './task-run-journal'
 import { createDagToolProvider } from './dag-tool'
 import { createTodoToolProvider } from './todo-tool'
@@ -96,7 +96,7 @@ import {
 import { log } from './logger'
 import { BridgeHandoverService } from './bridge'
 import { getFrontendServer, onFrontendServerEnded, stopAllFrontendServers } from './frontend-runtime'
-import { WindowObserver, type Observe } from './window-observer'
+import { ObservationUnavailableError, WindowObserver, type Observe } from './window-observer'
 import { windowsObservation } from './windows-observation'
 import { captureDisplay, copyImageToClipboard, createImageAttachment, cropScreenshot } from './screenshot'
 import { closeAllPreviewWindows, closePreviewWindow, openPreviewWindow } from './preview-window'
@@ -1018,12 +1018,16 @@ async function developProject(
     } catch (error) {
       log.warn('context.debug.persist.failed', error)
     }
+    const outcome = turnOutcome(result.stopped, result.error, result.observationPaused)
+    const events = journal.all()
+    const observationPaused = outcome.result === 'observationPaused'
     const turn: ConversationTurnRecord = {
       runId, taskId, continuedFromRunId,
       startedAt,
       endedAt: Date.now(),
-      ...turnOutcome(result.stopped, result.error),
-      tokenUsage: turnTokenUsage(journal.all(), runId),
+      ...outcome,
+      observation: result.observation && { ...result.observation, modelMs: observationModelMs(events, runId) },
+      tokenUsage: turnTokenUsage(events, runId, observationPaused),
     }
     const finalSnapshot = {
       version: 1 as const, runId, userMessageId, updatedAt: turn.endedAt!, revision: 0,
@@ -1034,8 +1038,8 @@ async function developProject(
     await checkpoint.close()
     project = await finishConversationRun(projectId, conversationId, finalSnapshot, turn)
     runFinished = true
-    await journal.append(runId, { type: 'run-finished', agentId, status: result.stopped ? 'stopped' : result.error ? 'failed' : 'normal', error: result.error })
-    runFinished = true
+    const status = outcome.result === 'other' || outcome.result === 'timeout' ? 'failed' : outcome.result
+    await journal.append(runId, { type: 'run-finished', agentId, status, error: result.error })
     await removeRunSnapshot(checkpointPath).catch((error) => log.warn('conversation.checkpoint.cleanup-failed', error))
     if (!observe) {
       for (const message of snapshotMessages(finalSnapshot)) {
@@ -1064,7 +1068,7 @@ async function developProject(
         conversationId,
       })
     }
-    return { project, writtenFiles: result.writtenFiles, stopped: result.stopped, error: result.error }
+    return { project, writtenFiles: result.writtenFiles, stopped: result.stopped, error: result.error, observationPaused }
   } catch (error) {
     // A notification failure after persistence must not rewrite a completed run.
     if (!runFinished) {
@@ -1701,10 +1705,10 @@ app.whenReady().then(async () => {
     requireMainFrame(event)
     return observer.list()
   })
-  ipcMain.handle('observation:authorize', (event, projectId: string, conversationId: string, choice: string) => {
+  ipcMain.handle('observation:authorize', (event, projectId: string, conversationId: string, choice: string, replaceId?: string) => {
     requireMainFrame(event)
     if (getConversationState(projectId, conversationId) !== 'idle') throw new Error('Conversation busy')
-    return observer.authorize(conversationKey(projectId, conversationId), choice)
+    return observer.authorize(conversationKey(projectId, conversationId), choice, replaceId)
   })
   ipcMain.handle('observation:revoke', (event, id: string) => {
     requireMainFrame(event)
@@ -1763,11 +1767,12 @@ app.whenReady().then(async () => {
           id: observationId, unavailable: false, title: result.title, hasControls: Boolean(result.controls), capturedAt: Date.now(),
         })
         return result
-      } catch {
+      } catch (error) {
         turn.throwIfAborted()
         binding.signal.throwIfAborted()
+        if (!(error instanceof ObservationUnavailableError)) throw error
         if (!event.sender.isDestroyed()) event.sender.send('observation:status', { id: observationId, unavailable: true })
-        throw new Error('目标窗口不可用，请检查窗口是否关闭、最小化或禁止截图。停止观察后请重新授权。 / Window unavailable. Stop observing and authorize again.')
+        throw error
       }
     })
     const startedAt = Date.now()
@@ -1780,7 +1785,7 @@ app.whenReady().then(async () => {
       }, signal, startedAt, (project) => {
         if (!event.sender.isDestroyed()) event.sender.send('project:updated', projectForRenderer(project))
       }, traceId, continueFromMessageId, observe)
-      if (!result.error && !result.stopped) {
+      if (!result.error && !result.stopped && !result.observationPaused) {
         void bridgeHandover.sync(getProjects).catch((error) => log.warn('bridge.sync.failed', error))
       }
       return { ...result, project: result.project ? projectForRenderer(result.project) : undefined }

@@ -185,7 +185,7 @@ declare global {
       ): Promise<DevelopmentResult>
       windowObservationSupported: boolean
       listObservationWindows(): Promise<WindowChoice[]>
-      authorizeObservation(projectId: string, conversationId: string, choice: string): Promise<string>
+      authorizeObservation(projectId: string, conversationId: string, choice: string, replaceId?: string): Promise<string>
       revokeObservation(id: string): Promise<void>
       onObservationStatus(listener: (status: ObservationStatus) => void): () => void
       stopDevelopment(projectId: string, conversationId: string): Promise<boolean>

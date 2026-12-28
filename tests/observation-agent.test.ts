@@ -19,7 +19,7 @@ vi.mock('../src/main/context-worker-client', async (importOriginal) => {
 })
 
 import { develop } from '../src/main/agent'
-import type { Observe } from '../src/main/window-observer'
+import { ObservationUnavailableError, type Observe } from '../src/main/window-observer'
 
 const project: Project = {
   id: 'project', name: 'Project', archived: false, defaultModelConfigId: null,
@@ -46,12 +46,16 @@ function response(delta: object): Response {
 afterEach(() => vi.unstubAllGlobals())
 
 const image = { id: 'shot', name: 'shot.png', mediaType: 'image/png' as const, dataUrl: 'data:image/png;base64,c2hvdA==' }
-const frame = { title: 'Test Window', controls: 'Edit: 验收 763', image }
-function run(observe: Observe, supportsImageInput = true, layeredEnabled = true) {
+const capture = { screenshotMs: 17, accessibilityMs: 25, controlCount: 1, width: 640, height: 480, imageBytes: 4 }
+const frame = { capture, title: 'Test Window', controls: 'Edit: 验收 763', image }
+function run(observe: Observe, supportsImageInput = true, layeredEnabled = true, withHistory = false) {
   const snapshot = vi.fn()
   const checkpoint = vi.fn(async () => {})
   const result = develop(project, { ...model, supportsImageInput }, { ...contextConfig, layeredEnabled },
-    { modelRequestsPerRound: 3, toolCallsPerRequest: 4 }, history, undefined, snapshot, {
+    { modelRequestsPerRound: 3, toolCallsPerRequest: 4 }, withHistory ? [
+      { id: 'old', role: 'user', content: 'Previous question' },
+      { id: 'reply', role: 'assistant', content: 'Previous reply' }, ...history,
+    ] : history, undefined, snapshot, {
       conversationId: 'conversation', latestUserMessageId: 'user', observe, onCheckpoint: checkpoint,
       hotLongTermContent: 'DO NOT INCLUDE LONG TERM',
     })
@@ -66,6 +70,13 @@ describe('read-only observation agent', () => {
     const { result, snapshot, checkpoint } = run(observe, true, layered)
     const completed = await result
     expect(completed.error).toBeUndefined()
+    expect(completed.observation?.capture).toEqual(capture)
+    expect(completed.observation?.captureMs).toBeGreaterThanOrEqual(0)
+    const tokens = completed.observation!.estimatedTokens!
+    expect(tokens.controls).toBeGreaterThan(0)
+    expect(tokens.totalInput).toBeGreaterThan(tokens.imageBudget)
+    expect(tokens.history).toBe(0)
+    expect(JSON.stringify(completed.observation)).not.toContain(frame.title)
     expect(observe).toHaveBeenCalledTimes(1)
     expect(fetch).toHaveBeenCalledTimes(1)
     const body = JSON.parse(String(fetch.mock.calls[0][1].body))
@@ -83,6 +94,15 @@ describe('read-only observation agent', () => {
     expect(stored).not.toContain(image.dataUrl)
   })
 
+  it('separates retained chat history from an image-only observation', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => response({ content: 'Read.' })))
+    const completed = await run(async () => ({ ...frame, controls: '', capture: { ...capture, controlCount: 0 } }),
+      true, true, true).result
+    const tokens = completed.observation!.estimatedTokens!
+    expect(tokens.controls).toBe(0)
+    expect(tokens.history).toBeGreaterThan(0)
+  })
+
   it('does not read for a text-only model or call a model when observation fails', async () => {
     const fetch = vi.fn()
     vi.stubGlobal('fetch', fetch)
@@ -90,6 +110,18 @@ describe('read-only observation agent', () => {
     expect((await run(observe, false).result).error).toContain('Image input required')
     expect(observe).not.toHaveBeenCalled()
     expect((await run(observe).result).error).toContain('closed')
+    expect(fetch).not.toHaveBeenCalled()
+  })
+
+  it('returns a pause, not an error or fabricated assistant message, before any model request', async () => {
+    const fetch = vi.fn()
+    vi.stubGlobal('fetch', fetch)
+    const paused = await run(async () => { throw new ObservationUnavailableError() }).result
+    expect(paused.observationPaused).toBe(true)
+    expect(paused.error).toBeUndefined()
+    expect(paused.stopped).toBe(false)
+    expect(paused.observation).toEqual({ captureMs: expect.any(Number) })
+    expect(paused.timeline).toEqual([])
     expect(fetch).not.toHaveBeenCalled()
   })
 
