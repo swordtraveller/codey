@@ -336,10 +336,10 @@ export const Composer = memo(function Composer({
           </Button>
           {attachmentMenuOpen && (
             <div className="attachment-menu-popover" role="menu">
-              {onPreflight && (['focus', 'single', 'twoLine'] as const).map(mode => (
+              {onPreflight && (['focus', 'single', 'twoLine', 'replace'] as const).map(mode => (
                 <Button key={mode} appearance="subtle" className="attachment-menu-item" role="menuitem" type="button"
                   onClick={() => { setAttachmentMenuOpen(false); onPreflight(mode) }}>
-                  {t(mode === 'single' ? 'singleTitle' : mode === 'twoLine' ? 'twoLineTitle' : 'preflightTitle')}
+                  {t(mode === 'single' ? 'singleTitle' : mode === 'twoLine' ? 'twoLineTitle' : mode === 'replace' ? 'replaceTitle' : 'preflightTitle')}
                 </Button>
               ))}
               {onPractice && (

@@ -105,9 +105,30 @@ public static class NotepadProbe {
         }
         return position;
     }
-    static bool CaretAt(IntPtr field, string text) {
-        long position = CaretPosition(field, text);
+    static bool CaretAtPosition(IntPtr field, int position) {
         return Query(field, selection) == (position * 0x10001L);
+    }
+    static bool CaretAt(IntPtr field, string text) {
+        return CaretAtPosition(field, CaretPosition(field, text));
+    }
+    const string replaceBefore = "验收甲\r\n编号 731";
+    const string replaceAfter = "验收乙\r\n编号 731";
+    static string ReplaceSourceIssue(IntPtr field) {
+        long length = Query(field, textLength);
+        if (length < 0) return "unreadable";
+        if (length != replaceBefore.Length || !ReadExact(field, replaceBefore)) return "notEmpty";
+        return CaretAt(field, replaceBefore) ? null : "unreadable";
+    }
+    static bool SelectRange(IntPtr field, int start, int end) {
+        IntPtr result;
+        long expected = ((long)end << 16) | (uint)start;
+        return Send(field, 0xB1, new IntPtr(start), new IntPtr(end), messageFlags, 150, out result) != IntPtr.Zero &&
+            Query(field, selection) == expected;
+    }
+    static bool ReplaceSelectionReady(IntPtr field) {
+        long expected = ((long)3 << 16) | (uint)2;
+        return Query(field, textLength) == replaceBefore.Length && ReadExact(field, replaceBefore) &&
+            Query(field, selection) == expected;
     }
     static string ClassName(IntPtr window) {
         var name = new StringBuilder(128);
@@ -261,6 +282,29 @@ public static class NotepadProbe {
         }
         return "verified";
     }
+    static string Replace(IntPtr window, Target target, IntPtr bound, int thread) {
+        if (!RequestPermit()) return "lost";
+        var before = Identify(window);
+        if (before == null || before.key != target.key || !StillFocused(window, target, bound, thread) || Accessible(bound, target.pid) != null) return "lost";
+        string issue = ReplaceSourceIssue(bound);
+        if (issue != null) return issue;
+        if (!StillFocused(window, target, bound, thread) || Accessible(bound, target.pid) != null) return "lost";
+        // Select only the fixed third character. Immediately before writing, verify
+        // the original document and selection still match; user edits during the
+        // selection/focus transition must not be overwritten.
+        if (!SelectRange(bound, 2, 3)) return "uncertain";
+        var selectedTarget = Identify(window);
+        if (selectedTarget == null || selectedTarget.key != target.key ||
+            !StillFocused(window, target, bound, thread) || Accessible(bound, target.pid) != null ||
+            !ReplaceSelectionReady(bound) || !StillFocused(window, target, bound, thread)) return "uncertain";
+        if (!SendTextOnce(bound, "乙")) return "uncertain";
+        var after = Identify(window);
+        if (after == null || after.key != target.key || !StillFocused(window, target, bound, thread) ||
+            Accessible(bound, target.pid) != null || Query(bound, textLength) != replaceAfter.Length ||
+            !ReadExact(bound, replaceAfter) || !CaretAtPosition(bound, 3) ||
+            !StillFocused(window, target, bound, thread)) return "uncertain";
+        return "verified";
+    }
     static string Monitor(string key, string title, string mode) {
         IntPtr window = new IntPtr(long.Parse(key.Split(':')[0]));
         var clock = Stopwatch.StartNew();
@@ -292,9 +336,12 @@ public static class NotepadProbe {
                     if (bound != IntPtr.Zero) return "lost";
                     if (now - activated >= 2000) return issue;
                 } else {
-                    if (mode != "focus") {
+                    if (mode == "single" || mode == "twoLine") {
                         string empty = Empty(field);
                         if (empty != null) return empty;
+                    } else if (mode == "replace") {
+                        string sourceIssue = ReplaceSourceIssue(field);
+                        if (sourceIssue != null) return sourceIssue;
                     }
                     if (bound == IntPtr.Zero) {
                         bound = field;
@@ -309,6 +356,7 @@ public static class NotepadProbe {
                         if (!StillFocused(window, target, bound, boundThread)) return "lost";
                         if (mode == "single") return Single(window, final, bound, boundThread, clock, now);
                         if (mode == "twoLine") return TwoLine(window, final, bound, boundThread);
+                        if (mode == "replace") return Replace(window, final, bound, boundThread);
                         return "passed";
                     }
                 }

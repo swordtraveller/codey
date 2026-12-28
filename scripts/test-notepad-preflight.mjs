@@ -49,20 +49,31 @@ const fixture = script.replace(/    delegate bool WindowCallback[\s\S]*?(?=    s
     static long now;
     static IntPtr windowId = new IntPtr(1);
     static string content;
-    static int requestedStep, completedSteps, charOffset, sends, reads, permits, acknowledgements;
-    static bool requested;
+    static int requestedStep, completedSteps, charOffset, sends, reads, permits, acknowledgements, selectedStart = -1, selectedEnd = -1;
+    static bool requested, selectionMutationApplied;
     static bool IsTwoLine() { return scenario.StartsWith("twoLine"); }
-    static bool IsInput() { return scenario.StartsWith("input") || IsTwoLine(); }
+    static bool IsReplace() { return scenario.StartsWith("replace"); }
+    static bool IsInput() { return scenario.StartsWith("input") || IsTwoLine() || IsReplace(); }
     static Target Identify(IntPtr window) {
         string key = ((scenario == "inputReplaced" && requested) ||
             (scenario == "inputAfterReplaced" && sends > 0) ||
-            (scenario == "twoLineReplaced" && requestedStep >= 2)) ? "2" : "1";
+            (scenario == "twoLineReplaced" && requestedStep >= 2) ||
+            (scenario == "replaceReplaced" && sends > 0)) ? "2" : "1";
         return new Target { key = key, title = sends > 0 ? "*test" : "test", pid = 42 };
     }
     static IntPtr GetForegroundWindow() {
+        if (!selectionMutationApplied && selectedStart >= 0 && scenario == "replaceEditedAfterSelect") {
+            content += "用户修改";
+            selectionMutationApplied = true;
+        }
+        if (!selectionMutationApplied && selectedStart >= 0 && scenario == "replaceSelectionChanged") {
+            selectedStart = selectedEnd = 4;
+            selectionMutationApplied = true;
+        }
         return (scenario == "blur" && now >= 300) || (scenario == "inputLost" && requested) ||
             (scenario == "inputAfterLost" && sends > 0) ||
-            (scenario == "twoLineFocusLost" && completedSteps >= 1) ? IntPtr.Zero : windowId;
+            (scenario == "twoLineFocusLost" && completedSteps >= 1) ||
+            (scenario == "replaceFocusLost" && requested) ? IntPtr.Zero : windowId;
     }
     const int messageFlags = 0x22;
     const char sample = '\u9a8c';
@@ -76,8 +87,10 @@ const fixture = script.replace(/    delegate bool WindowCallback[\s\S]*?(?=    s
             return content.Length;
         }
         if (message == selection) {
+            if (IsReplace() && selectedStart >= 0) return ((long)selectedEnd << 16) | (uint)selectedStart;
             if (scenario == "inputSelection") return 1;
             if ((scenario == "inputCaret" || scenario == "twoLineCaret") && sends > 0) return 0;
+            if (scenario == "replaceCaret") return PackedCaret(CaretPosition(content) - 1);
             return PackedCaret(CaretPosition(content));
         }
         return -1;
@@ -93,7 +106,7 @@ const fixture = script.replace(/    delegate bool WindowCallback[\s\S]*?(?=    s
             result.ToInt64() == 1 && text.Length == 1 && text[0] == sample;
     }
     static bool RequestPermit() {
-        if (requested || !scenario.StartsWith("input")) throw new Exception("Unexpected permit");
+        if (requested || (!scenario.StartsWith("input") && !IsReplace())) throw new Exception("Unexpected permit");
         requested = true;
         if (scenario == "inputStale") now += 251;
         return scenario != "inputOrphan";
@@ -117,7 +130,14 @@ const fixture = script.replace(/    delegate bool WindowCallback[\s\S]*?(?=    s
     static IntPtr Send(IntPtr field, int msg, IntPtr w, IntPtr l, int flags, int ms, out IntPtr result) {
         if (!IsInput() || field.ToInt64() != 2) throw new Exception("Unexpected destination");
         result = IntPtr.Zero;
-        if (msg == 0x100 && IsTwoLine() && requestedStep == 2 && charOffset == 0) {
+        if (IsReplace() && msg == 0xB1) {
+            if (!requested || w.ToInt64() != 2 || l.ToInt64() != 3 || selectedStart >= 0) throw new Exception("Wrong replacement selection");
+            selectedStart = 2; selectedEnd = 3;
+        } else if (IsReplace() && msg == 0x102) {
+            if (!requested || w.ToInt64() != 0x4E59 || l.ToInt64() != 1 || selectedStart != 2 || selectedEnd != 3 || ++sends != 1) throw new Exception("Wrong replacement action");
+            content = content.Remove(2, 1).Insert(2, "乙");
+            selectedStart = selectedEnd = 3;
+        } else if (msg == 0x100 && IsTwoLine() && requestedStep == 2 && charOffset == 0) {
             if (scenario == "twoLineTimeout") return IntPtr.Zero;
             charOffset++;
             sends++;
@@ -152,7 +172,7 @@ const fixture = script.replace(/    delegate bool WindowCallback[\s\S]*?(?=    s
     static IntPtr Read(IntPtr field, int msg, IntPtr w, StringBuilder text, int flags, int ms, out IntPtr result) {
         if (field.ToInt64() != 2 || msg != 0xD || !IsInput()) throw new Exception("Unexpected read");
         reads++;
-        string value = scenario == "inputMismatch" || scenario == "twoLineMismatch" ? "?" : content;
+        string value = scenario == "inputMismatch" || scenario == "twoLineMismatch" || scenario == "replaceMismatch" && sends > 0 ? "?" : content;
         text.Append(value);
         result = new IntPtr(value.Length);
         return new IntPtr(1);
@@ -188,6 +208,24 @@ const fixture = script.replace(/    delegate bool WindowCallback[\s\S]*?(?=    s
         return position;
     }
     static bool CaretAt(IntPtr field, string text) { return Query(field, selection) == PackedCaret(CaretPosition(text)); }
+    static bool CaretAtPosition(IntPtr field, int position) { return Query(field, selection) == PackedCaret(position); }
+    const string replaceBefore = "验收甲\\r\\n编号 731";
+    const string replaceAfter = "验收乙\\r\\n编号 731";
+    static string ReplaceSourceIssue(IntPtr field) {
+        long length = Query(field, textLength);
+        if (length < 0) return "unreadable";
+        if (length != replaceBefore.Length || !ReadExact(field, replaceBefore)) return "notEmpty";
+        return CaretAt(field, replaceBefore) ? null : "unreadable";
+    }
+    static bool SelectRange(IntPtr field, int start, int end) {
+        IntPtr result;
+        long expected = ((long)end << 16) | (uint)start;
+        return Send(field, 0xB1, new IntPtr(start), new IntPtr(end), messageFlags, 150, out result) != IntPtr.Zero && Query(field, selection) == expected;
+    }
+    static bool ReplaceSelectionReady(IntPtr field) {
+        long expected = ((long)3 << 16) | (uint)2;
+        return Query(field, textLength) == replaceBefore.Length && ReadExact(field, replaceBefore) && Query(field, selection) == expected;
+    }
     static int GetWindowThreadProcessId(IntPtr h, out int pid) {
         bool child = h != windowId;
         pid = child && scenario == "foreign" ? 43 : 42;
@@ -230,11 +268,15 @@ const fixture = script.replace(/    delegate bool WindowCallback[\s\S]*?(?=    s
         scenario = test;
         now = 0;
         requested = false;
+        selectionMutationApplied = false;
         requestedStep = completedSteps = charOffset = sends = reads = permits = acknowledgements = 0;
-        content = scenario == "inputNonempty" || scenario == "twoLineNonempty" ? "xx" : "";
-        string mode = scenario.StartsWith("input") ? "single" : IsTwoLine() ? "twoLine" : "focus";
+        selectedStart = selectedEnd = -1;
+        content = IsReplace() ? (scenario == "replaceNonempty" ? "not the fixed text" : "验收甲\\r\\n编号 731") :
+            scenario == "inputNonempty" || scenario == "twoLineNonempty" ? "xx" : "";
+        string mode = scenario.StartsWith("input") ? "single" : IsTwoLine() ? "twoLine" : IsReplace() ? "replace" : "focus";
         string result = Monitor("1", "test", mode) + ":" + now;
         if (scenario.StartsWith("input")) return result + ":" + sends + ":" + reads;
+        if (IsReplace()) return result + ":" + sends + ":" + (requested ? 1 : 0) + ":" + (selectedStart >= 0 ? 1 : 0);
         if (IsTwoLine()) return result + ":" + sends + ":" + reads + ":" + permits + ":" + acknowledgements;
         return result;
     }
@@ -266,6 +308,9 @@ Object.assign(expectations, {
   twoLineMismatch: 'uncertain:5000:3:1:1:0', twoLineCaret: 'uncertain:5000:3:1:1:0',
   twoLineAckLost: 'lost:5000:3:1:1:1', twoLineExtra: 'uncertain:5000:3:2:2:1',
   twoLineTimeout: 'uncertain:5000:3:2:2:1',
+  replaceOk: 'verified:5000:1:1:1', replaceNonempty: 'notEmpty:0:0:0:0', replaceCaret: 'unreadable:0:0:0:0',
+  replaceMismatch: 'uncertain:5000:1:1:1', replaceFocusLost: 'lost:5000:0:1:0', replaceReplaced: 'uncertain:5000:1:1:1',
+  replaceEditedAfterSelect: 'uncertain:5000:0:1:1', replaceSelectionChanged: 'uncertain:5000:0:1:1',
 })
 const actual = execFileSync(exe, args(bootstrap), {
   input: input(fixture, { tests: Object.keys(expectations) }), timeout: 12000,
@@ -273,7 +318,7 @@ const actual = execFileSync(exe, args(bootstrap), {
 }).trim().split(/\r?\n/)
 assert.deepEqual(actual, Object.values(expectations).flatMap(result =>
   result.startsWith('passed:') || result.startsWith('lost:') || (result.split(':').length >= 4 && result.split(':')[1] !== '0') ? ['waiting', 'checking', result] : ['waiting', result]))
-console.log(`Passed: ${Object.keys(expectations).length} simulated focus, editor, input, two-line and readback checks.`)
+console.log(`Passed: ${Object.keys(expectations).length} simulated focus, editor, input, two-line, fixed replacement and readback checks.`)
 // Exercise the actual line protocol with open stdin, including parent exit at ready.
 const handshake = fixture.replace(/    static bool RequestPermit\(\) \{[\s\S]*?\n    \}/, `
     static bool RequestPermit() {
@@ -282,19 +327,25 @@ const handshake = fixture.replace(/    static bool RequestPermit\(\) \{[\s\S]*?\
         return Console.ReadLine() == "commit";
     }`)
 assert.ok(!handshake.includes('DllImport') && handshake.includes('Console.ReadLine() == "commit"'))
-for (const permit of ['commit\n', '']) {
-  const child = spawn(exe, args(bootstrap), { windowsHide: true, timeout: 12000 })
-  let output = ''
-  child.stdout.setEncoding('utf8').on('data', data => {
-    output += data
-    if (output.trimEnd().endsWith('ready')) child.stdin.end(permit)
-  })
-  const closed = once(child, 'close')
-  child.stdin.write(input(handshake, { tests: ['inputOk'] }))
-  assert.equal((await closed)[0], 0)
-  assert.deepEqual(output.trim().split(/\r?\n/), ['waiting', 'checking', 'ready', permit ? 'verified:5000:1:1' : 'lost:5000:0:0'])
+for (const scenario of ['inputOk', 'replaceOk']) {
+  for (const permit of ['commit\n', '']) {
+    const child = spawn(exe, args(bootstrap), { windowsHide: true, timeout: 12000 })
+    let output = ''
+    child.stdout.setEncoding('utf8').on('data', data => {
+      output += data
+      if (output.trimEnd().endsWith('ready')) child.stdin.end(permit)
+    })
+    const closed = once(child, 'close')
+    child.stdin.write(input(handshake, { tests: [scenario] }))
+    assert.equal((await closed)[0], 0)
+    const committed = scenario === 'inputOk' ? 'verified:5000:1:1' : 'verified:5000:1:1:1'
+    const rejected = scenario === 'inputOk' ? 'lost:5000:0:0' : 'lost:5000:0:1:0'
+    assert.deepEqual(output.trim().split(/\r?\n/), ['waiting', 'checking', 'ready', permit ? committed : rejected])
+  }
 }
-console.log('Passed: live helper handshake and EOF rejection with simulated controls.')
+console.log('Passed: live single-input and replacement handshakes, commit permits, and EOF rejection with simulated controls.')
+
+
 
 // Exercise each two-line permit and readback acknowledgement through real stdin.
 const twoLineHandshake = fixture
@@ -391,7 +442,10 @@ try {
         if (!SendTextOnce(field, "验收甲") || Query(field, textLength) != 3 || !ReadExact(field, "验收甲") || !CaretAt(field, "验收甲")) return "first line";
         if (!SendTextOnce(field, "\\r") || Query(field, textLength) != 5 || !ReadExact(field, "验收甲\\r\\n") || !CaretAt(field, "验收甲\\r\\n")) return "line break";
         if (!SendTextOnce(field, "编号 731") || Query(field, textLength) != 11 || !ReadExact(field, "验收甲\\r\\n编号 731") || !CaretAt(field, "验收甲\\r\\n编号 731")) return "second line";
-        return Query(field, textLength) + ":" + ReadExact(field, "验收甲\\r\\n编号 731") + ":" + CaretAt(field, "验收甲\\r\\n编号 731");
+        if (ReplaceSourceIssue(field) != null) return "replacement source";
+        if (!SelectRange(field, 2, 3) || !ReplaceSelectionReady(field) || !SendTextOnce(field, "乙")) return "replacement dispatch";
+        if (Query(field, textLength) != 11 || !ReadExact(field, "验收乙\\r\\n编号 731") || !CaretAtPosition(field, 3)) return "replacement readback";
+        return Query(field, textLength) + ":" + ReadExact(field, "验收乙\\r\\n编号 731") + ":" + CaretAtPosition(field, 3);
     }
 }
 "@
@@ -402,7 +456,7 @@ foreach ($handle in $request.handles) { [Console]::WriteLine([NotepadProbe]::Ver
     timeout: 12000, stdio: 'pipe', encoding: 'utf8', windowsHide: true,
   })
   assert.deepEqual(readback.trim().split(/\r?\n/), ['11:True:True', '11:True:True'])
-  console.log('Passed: cross-process two-line text, newline, caret and readback on private Edit and RichEdit controls.')
+  console.log('Passed: cross-process two-line entry, fixed character replacement, caret and readback on private Edit and RichEdit controls.')
 } finally {
   if (controls.exitCode === null) controls.kill()
 }

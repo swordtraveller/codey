@@ -39,7 +39,7 @@ export class NotepadPreflight {
 
   async list(conversation: string, mode: NotepadMode = 'focus'): Promise<WindowChoice[]> {
     if (this.run) throw new Error('Desktop busy')
-    if (!['focus', 'single', 'twoLine'].includes(mode)) throw new Error('Invalid mode')
+    if (!['focus', 'single', 'twoLine', 'replace'].includes(mode)) throw new Error('Invalid mode')
     const choices: typeof this.choices = new Map()
     this.choices = choices
     const targets = await this.adapter.list()
@@ -70,7 +70,7 @@ export class NotepadPreflight {
         ? [{ type: 'typeText', text: '验' }]
         : mode === 'twoLine'
           ? [{ type: 'typeText', text: '验收甲' }, { type: 'lineBreak' }, { type: 'typeText', text: '编号 731' }]
-          : []
+          : mode === 'replace' ? [{ type: 'typeText', text: '乙' }] : []
       if (actions.length) {
         const grant = randomUUID()
         this.coordinator.authorize(grant, conversation, choice.target.key)
@@ -98,7 +98,7 @@ export class NotepadPreflight {
       this.host.unregisterStop()
     }
     // After releasing the one-shot permit, a missing reply cannot prove no input.
-    const requiredSteps = mode === 'single' ? 1 : mode === 'twoLine' ? 3 : 0
+    const requiredSteps = mode === 'single' || mode === 'replace' ? 1 : mode === 'twoLine' ? 3 : 0
     if (issued > 0) return !signal.aborted && result === 'verified' && issued === requiredSteps ? 'verified' : 'uncertain'
     if ((result === 'verified' && requiredSteps > 0) || (requiredSteps > 0 && result === 'passed')) return 'failed'
     return signal.aborted ? (signal.reason === 'timeout' ? 'timeout' : 'stopped') : result

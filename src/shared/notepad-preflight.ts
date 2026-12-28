@@ -1,4 +1,4 @@
-export type NotepadMode = 'focus' | 'single' | 'twoLine'
+export type NotepadMode = 'focus' | 'single' | 'twoLine' | 'replace'
 export type PreflightProgress = 'waiting' | 'checking'
 export const nativePreflightResults = [
   'passed', 'verified', 'notEmpty', 'unreadable', 'uncertain', 'changed', 'lost', 'timeout', 'busy',

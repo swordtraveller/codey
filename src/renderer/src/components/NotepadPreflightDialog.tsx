@@ -11,6 +11,7 @@ export function NotepadPreflightDialog({ projectId, conversationId, mode, onClos
 }): React.JSX.Element {
   const single = mode === 'single'
   const twoLine = mode === 'twoLine'
+  const replace = mode === 'replace'
   const { t } = useTranslation()
   const [choices, setChoices] = useState<WindowChoice[]>([])
   const [selected, setSelected] = useState('')
@@ -47,7 +48,7 @@ export function NotepadPreflightDialog({ projectId, conversationId, mode, onClos
     run.current = { id: selected, stopping: false }
     setPhase('starting')
     try { setPhase(await window.codey.startPreflight(projectId, conversationId, selected, mode)) }
-    catch { setPhase(single || twoLine ? 'uncertain' : 'failed') }
+    catch { setPhase(single || twoLine || replace ? 'uncertain' : 'failed') }
     finally { run.current = undefined }
   }
 
@@ -62,17 +63,17 @@ export function NotepadPreflightDialog({ projectId, conversationId, mode, onClos
     <Dialog open onOpenChange={(_, data) => { if (!data.open) busy ? stop() : onClose() }}>
       <DialogSurface>
         <DialogBody>
-          <DialogTitle>{t(single ? 'singleTitle' : twoLine ? 'twoLineTitle' : 'preflightTitle')}</DialogTitle>
+          <DialogTitle>{t(single ? 'singleTitle' : twoLine ? 'twoLineTitle' : replace ? 'replaceTitle' : 'preflightTitle')}</DialogTitle>
           <DialogContent className="dialog-fields">
-            <span>{t(single ? 'singleScope' : twoLine ? 'twoLineScope' : 'preflightScope')}</span>
+            <span>{t(single ? 'singleScope' : twoLine ? 'twoLineScope' : replace ? 'replaceScope' : 'preflightScope')}</span>
             <select className="observation-select" aria-label={t('preflightSelect')} disabled={phase !== 'idle'}
               value={selected} onChange={event => setSelected(event.target.value)}>
               <option value="">{t('preflightSelect')}</option>
               {choices.map(choice => <option key={choice.id} value={choice.id}>{choice.label}</option>)}
             </select>
-            <strong role="status">{t(phase === 'checking' ? (single ? 'singleChecking' : twoLine ? 'twoLineChecking' : 'preflightState.checking')
-              : phase === 'verified' ? (single ? 'singleVerified' : twoLine ? 'twoLineVerified' : 'preflightState.verified')
-                : `preflightState.${phase}`)}</strong>
+            <strong role="status">{t(phase === 'checking' ? (single ? 'singleChecking' : twoLine ? 'twoLineChecking' : replace ? 'replaceChecking' : 'preflightState.checking')
+              : phase === 'verified' ? (single ? 'singleVerified' : twoLine ? 'twoLineVerified' : replace ? 'replaceVerified' : 'preflightState.verified')
+                : replace && phase === 'notEmpty' ? 'replaceNotExact' : replace && phase === 'unreadable' ? 'replaceCaret' : `preflightState.${phase}`)}</strong>
           </DialogContent>
           <DialogActions>
             {busy ? <Button appearance="primary" disabled={phase === 'stopping'} onClick={stop}>
@@ -80,7 +81,7 @@ export function NotepadPreflightDialog({ projectId, conversationId, mode, onClos
             </Button> : <>
               <Button disabled={phase === 'loading'} onClick={() => void refresh()}>{t('refresh')}</Button>
               <Button onClick={onClose}>{t('close')}</Button>
-              <Button appearance="primary" disabled={!selected || phase !== 'idle'} onClick={() => void start()}>{t(single ? 'singleAllow' : twoLine ? 'twoLineAllow' : 'preflightAllow')}</Button>
+              <Button appearance="primary" disabled={!selected || phase !== 'idle'} onClick={() => void start()}>{t(single ? 'singleAllow' : twoLine ? 'twoLineAllow' : replace ? 'replaceAllow' : 'preflightAllow')}</Button>
             </>}
           </DialogActions>
         </DialogBody>

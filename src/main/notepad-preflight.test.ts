@@ -220,3 +220,26 @@ describe('Notepad fixed two-line authorization', () => {
     expect(send).toHaveBeenCalledTimes(2)
   })
 })
+
+
+describe('Notepad fixed-character replacement authorization', () => {
+  it('requires one explicit, single-use permit and a verified native readback', async () => {
+    const { probe, adapter, choose, finish } = setup()
+    const result = probe.start(conversation, await choose('replace'), 'replace')
+    const permit = adapter.check.mock.calls[0][4]!
+    const dispatch = vi.fn(async () => {})
+    await permit(1, dispatch)
+    await expect(permit(2, dispatch)).rejects.toThrow()
+    finish('verified')
+    expect(await result).toBe('verified')
+    expect(dispatch).toHaveBeenCalledOnce()
+  })
+  it('keeps a dispatched replacement uncertain when the helper cannot verify the result', async () => {
+    const { probe, adapter, choose } = setup()
+    adapter.check.mockImplementationOnce(async (_, _progress, _signal, _mode, permit) => {
+      await permit!(1, async () => {})
+      return 'uncertain'
+    })
+    expect(await probe.start(conversation, await choose('replace'), 'replace')).toBe('uncertain')
+  })
+})

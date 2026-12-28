@@ -41,7 +41,7 @@ function run(target?: WindowTarget, progress?: (state: PreflightProgress) => voi
         if ((state === 'waiting' && phase === 'starting') || (state === 'checking' && phase === 'waiting')) {
           phase = state
           progress(state)
-        } else if (state === 'ready' && mode === 'single' && phase === 'checking' && permit && !execution) {
+        } else if (state === 'ready' && (mode === 'single' || mode === 'replace') && phase === 'checking' && permit && !execution) {
           execution = permit(1, () => {
             child.stdin.end('commit\n')
             return closed // Keep the coordinator occupied through native readback and exit.
