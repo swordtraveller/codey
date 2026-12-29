@@ -15,11 +15,11 @@ async function reload(): Promise<void> {
   electronState.userData = directory
   await removeTemporaryDirectory(reset)
 }
-async function seed() {
+async function seed(computerUse = false) {
   const project = await createProject('Recovery')
   const conversationId = project.conversations[0].id
   await addMessage(project.id, conversationId, 'user', 'Make the change', undefined, undefined, undefined, undefined,
-    { startedAt: 1000, result: 'processing', runId: 'run' }, undefined, undefined, 'user')
+    { startedAt: 1000, result: 'processing', runId: 'run', computerUse }, undefined, undefined, 'user')
   await saveConversationContext(project.id, conversationId, [{ id: 'user', role: 'user', content: 'Make the change' }], undefined)
   const path = runCheckpointPath(project.id, conversationId)
   return { projectId: project.id, conversationId, path }
@@ -83,6 +83,18 @@ describe('interrupted run persistence and recovery', () => {
     await reload()
     const conversation = (await getProject(projectId, conversationId)).conversations[0]
     expect(conversation.messages[0].turn?.tokenUsage).toEqual({ totalTokens: 1250, partial: true })
+  })
+
+  it('keeps the Computer Use completion indicator available after reopening a conversation', async () => {
+    const { projectId, conversationId, path } = await seed(true)
+    const checkpoint = new RunCheckpoint(path, 'run', 'user', vi.fn())
+    await checkpoint.close()
+    await finishConversationRun(projectId, conversationId, checkpoint.current(), {
+      runId: 'run', startedAt: 1000, endedAt: 2000, result: 'normal',
+    })
+    await reload()
+    const [project] = await getProjectsForRenderer()
+    expect(project.conversations[0].history?.lastUserMessage?.turn).toMatchObject({ result: 'normal', computerUse: true })
   })
 
   it('does not replay a leftover checkpoint after atomically finishing a turn', async () => {

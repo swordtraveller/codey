@@ -75,6 +75,7 @@ import { ExternalEditorDialog } from './components/ExternalEditorDialog'
 import { ControlPracticeDialog } from './components/ControlPracticeDialog'
 import { ObservationBar, ObservationPicker, type ObservationGrant } from './components/WindowObservation'
 import { Composer } from './components/Composer'
+import { ComputerUseStatusBar } from './components/ComputerUseStatusBar'
 import { useConversationRuntime } from './hooks/useConversationRuntime'
 import { ConversationMessages } from './components/ConversationMessages'
 import { HelpDialog } from './components/HelpDialog'
@@ -429,6 +430,14 @@ export function App(): React.JSX.Element {
     ? [...activeConversation.messages].reverse().find((message) => message.role === 'user')
     : undefined
   const lastUserMessageId = !observation && activeConversationState === 'idle' ? lastUserMessage?.id : undefined
+  const computerUseTurn = conversationTurn?.computerUse === true
+    ? conversationTurn
+    : lastUserMessage?.turn?.computerUse === true
+      ? lastUserMessage.turn
+      : activeConversation?.history?.lastUserMessage?.turn?.computerUse === true
+        ? activeConversation.history.lastUserMessage.turn
+        : undefined
+  const computerUseTurnActive = conversationWorking && (conversationTurn?.computerUse === true || computerUseEnabled)
   const continueConversation = (): void => {
     if (!lastUserMessage || !canSend || observation) return
     const prompts = [t('continuePromptAbnormal'), t('continuePromptNormal')]
@@ -1336,7 +1345,7 @@ export function App(): React.JSX.Element {
           traceId, scope: 'renderer', phase: 'user-message-published', projectId, conversationId,
           durationMs: performance.now() - sendStartedAt, data: { contentChars: content.length, imageCount: images.length, attachmentCount: attachments.length },
         })
-        beginTurn({ projectId, conversationId, userMessageId, traceId })
+        beginTurn({ projectId, conversationId, userMessageId, traceId, computerUse: computerUseEnabled && computerUseAvailable && !observation })
         window.codey.recordPerformanceTrace({ traceId, scope: 'renderer', phase: 'develop-ipc', projectId, conversationId })
         const result = await window.codey.develop(projectId, conversationId, content, images, attachments, traceId, continueFromMessageId, observation?.id, computerUseEnabled && computerUseAvailable && !observation)
         if (result.project) {
@@ -1701,6 +1710,10 @@ export function App(): React.JSX.Element {
                 {t('addFolder')}
               </Button>
             </div>
+          )}
+
+          {(computerUseTurn || computerUseTurnActive) && (
+            <ComputerUseStatusBar turn={computerUseTurn} active={computerUseTurnActive} />
           )}
 
           <div className="conversation-container">

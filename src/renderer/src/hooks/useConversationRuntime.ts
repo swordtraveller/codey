@@ -31,6 +31,7 @@ type BeginTurnOptions = {
   conversationId: string
   userMessageId: string
   traceId: string
+  computerUse?: boolean
 }
 
 export function useConversationRuntime({
@@ -114,7 +115,7 @@ export function useConversationRuntime({
     }
   }, [])
 
-  const beginTurn = useCallback(({ projectId, conversationId, userMessageId, traceId }: BeginTurnOptions): void => {
+  const beginTurn = useCallback(({ projectId, conversationId, userMessageId, traceId, computerUse }: BeginTurnOptions): void => {
     const conversationKey = `${projectId}:${conversationId}`
     activeTraceIdsRef.current[conversationKey] = traceId
     resetDevelopmentProgress(conversationKey)
@@ -128,6 +129,7 @@ export function useConversationRuntime({
         userMessageId,
         startedAt: Date.now(),
         result: 'processing',
+        computerUse,
       },
     }))
   }, [])

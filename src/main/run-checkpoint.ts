@@ -192,5 +192,5 @@ export function applyRunSnapshot(conversation: Conversation, snapshot: RunSnapsh
     conversation.agentMessages = history
   }
   if (snapshot.lastUsedModelId) conversation.lastUsedModelId = snapshot.lastUsedModelId
-  user.turn = turn
+  user.turn = user.turn.computerUse ? { ...turn, computerUse: true } : turn
 }

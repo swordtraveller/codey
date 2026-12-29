@@ -1,5 +1,7 @@
 import { BrowserWindow, desktopCapturer, nativeImage, screen, type NativeImage } from 'electron'
 import { encodeScreenshot } from './screenshot'
+import { computerUseOverlay } from './computer-use-overlay'
+import type { ComputerUseOverlayUpdate } from './computer-use-overlay'
 import type { AgentToolFrame, AgentToolProvider } from './agent-tool-provider'
 import type { ToolCall } from './tools'
 import type { ImageAttachment } from '../shared/image-attachments'
@@ -53,6 +55,7 @@ type ComputerUseFrame = AgentToolFrame & {
 type JsonObject = Record<string, unknown>
 type DesktopFrameCapture = { image: NativeImage; bounds: ComputerUseBounds }
 type DesktopCapture = () => Promise<DesktopFrameCapture>
+type OverlayUpdate = (update: ComputerUseOverlayUpdate) => void
 
 const maxWaitMs = 5_000
 
@@ -173,6 +176,7 @@ export class ComputerUseToolProvider implements AgentToolProvider {
     desktop: ComputerUseDesktop = new WindowsComputerUseDesktop(),
     hostPids: number[] = [process.pid],
     captureDesktop: DesktopCapture = capturePrimaryDisplay,
+    private readonly onOverlayUpdate?: OverlayUpdate,
   ) {
     this.desktop = desktop
     this.hostPids = [...new Set(hostPids.filter(pid => Number.isSafeInteger(pid) && pid > 0))]
@@ -287,7 +291,13 @@ export class ComputerUseToolProvider implements AgentToolProvider {
   }
 
   private async request<T>(request: ComputerUseDesktopOperation, signal: AbortSignal): Promise<T> {
-    return this.desktop.request<T>({ ...request, hostPids: this.hostPids }, signal)
+    const acting = request.operation !== 'observe' && request.operation !== 'list_windows'
+    if (acting) this.onOverlayUpdate?.({ phase: 'acting' })
+    try {
+      return await this.desktop.request<T>({ ...request, hostPids: this.hostPids }, signal)
+    } finally {
+      if (acting) this.onOverlayUpdate?.({ phase: 'thinking' })
+    }
   }
 
   private async capture(targetId: string | undefined, signal: AbortSignal): Promise<ComputerUseFrame> {
@@ -322,6 +332,7 @@ export class ComputerUseToolProvider implements AgentToolProvider {
     }
     this.currentTargetId = target.key
     this.latestFrame = frame
+    this.onOverlayUpdate?.({ phase: 'thinking', target: { ...target, title: target.title } })
     return frame
   }
 
@@ -360,9 +371,14 @@ function frameTarget(frame: ComputerUseFrame): NativeTarget {
 
 async function capturePrimaryDisplay(): Promise<DesktopFrameCapture> {
   const display = screen.getPrimaryDisplay()
-  const visibleWindows = BrowserWindow.getAllWindows().filter(window => !window.isDestroyed() && window.isVisible())
-  for (const window of visibleWindows) window.hide()
+  const resumePointer = computerUseOverlay.suspendForCapture()
+  const visibleWindows: BrowserWindow[] = []
   try {
+    for (const window of BrowserWindow.getAllWindows()) {
+      if (window.isDestroyed() || !window.isVisible()) continue
+      window.hide()
+      visibleWindows.push(window)
+    }
     await new Promise(resolve => setTimeout(resolve, 180))
     const sources = await desktopCapturer.getSources({
       types: ['screen'],
@@ -375,6 +391,7 @@ async function capturePrimaryDisplay(): Promise<DesktopFrameCapture> {
     if (!source || source.thumbnail.isEmpty()) throw new Error('Unable to capture the primary display')
     return { image: source.thumbnail, bounds: { left: display.bounds.x, top: display.bounds.y, right: display.bounds.x + display.bounds.width, bottom: display.bounds.y + display.bounds.height } }
   } finally {
+    resumePointer()
     for (const window of visibleWindows) {
       if (!window.isDestroyed()) window.showInactive()
     }

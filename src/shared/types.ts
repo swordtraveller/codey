@@ -686,6 +686,7 @@ export type ConversationTurnRecord = {
   runId?: string
   taskId?: string
   continuedFromRunId?: string
+  computerUse?: boolean
   observation?: import('./observation').ObservationMetrics
   tokenUsage?: { totalTokens: number; partial: boolean }
   startedAt: number

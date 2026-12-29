@@ -106,6 +106,7 @@ import type { NotepadMode } from '../shared/notepad-preflight'
 import type { PracticeMode } from '../shared/control-practice'
 import { windowsObservation } from './windows-observation'
 import { ComputerUseToolProvider } from './computer-use-provider'
+import { computerUseOverlay } from './computer-use-overlay'
 import { ComputerUseTaskControl, ComputerUseTaskError, toComputerUseResult, windowsComputerUseAdapter } from './computer-use-task'
 import type { ComputerUseResult } from '../shared/computer-use-task'
 import { captureDisplay, copyImageToClipboard, createImageAttachment, cropScreenshot } from './screenshot'
@@ -869,6 +870,7 @@ async function developProject(
   const runId = randomUUID()
   const continuedFromRunId = parent?.runId
   const taskId = parent?.type === 'run-started' ? parent.taskId : runId
+  const useDesktop = Boolean(computerUseEnabled && !observe && process.platform === 'win32' && modelConfig.supportsImageInput)
   const userMessageId = randomUUID()
   const currentUserMessage = {
     id: userMessageId,
@@ -888,7 +890,7 @@ async function developProject(
     undefined,
     createModelConfigSnapshot(modelConfig),
     contextConfig,
-    { startedAt, result: 'processing', runId, taskId, continuedFromRunId },
+    { startedAt, result: 'processing', runId, taskId, continuedFromRunId, computerUse: useDesktop },
     images,
     attachments,
     userMessageId,
@@ -941,7 +943,13 @@ async function developProject(
     : undefined
   let runStarted = false
   let runFinished = false
+  let desktopCompleted = false
+  const stopOverlay = (): void => computerUseOverlay.finish(runId, false)
   try {
+    if (useDesktop && !signal?.aborted) {
+      computerUseOverlay.begin(runId)
+      signal?.addEventListener('abort', stopOverlay, { once: true })
+    }
     await journal.append(runId, { type: 'run-started', agentId, userMessageId, taskId, continuedFromRunId, tokenLimit: agentLimits.tokensPerRound })
     runStarted = true
     const roundId = runId
@@ -984,8 +992,11 @@ async function developProject(
         error,
       }),
     )
-    const computerUseProvider = computerUseEnabled && !observe && process.platform === 'win32' && modelConfig.supportsImageInput
-      ? new ComputerUseToolProvider(undefined, [process.pid, ...BrowserWindow.getAllWindows().map(window => window.webContents.getOSProcessId())])
+    const computerUseProvider = useDesktop
+      ? new ComputerUseToolProvider(
+          undefined, [process.pid, ...BrowserWindow.getAllWindows().map(window => window.webContents.getOSProcessId())],
+          undefined, update => computerUseOverlay.update(runId, update),
+        )
       : undefined
     let result: Awaited<ReturnType<typeof develop>>
     try {
@@ -1097,6 +1108,7 @@ async function developProject(
     await checkpoint.close()
     project = await finishConversationRun(projectId, conversationId, finalSnapshot, turn)
     runFinished = true
+    desktopCompleted = turn.result === 'normal'
     const status = outcome.result === 'other' || outcome.result === 'timeout' ? 'failed' : outcome.result
     await journal.append(runId, { type: 'run-finished', agentId, status, error: result.error })
     await removeRunSnapshot(checkpointPath).catch((error) => log.warn('conversation.checkpoint.cleanup-failed', error))
@@ -1150,6 +1162,10 @@ async function developProject(
     }
     throw error
   } finally {
+    if (useDesktop) {
+      signal?.removeEventListener('abort', stopOverlay)
+      computerUseOverlay.finish(runId, desktopCompleted)
+    }
     kernel.finish(agentId, 'failed')
   }
 }
@@ -1246,6 +1262,7 @@ function createMainWindow(): void {
     developmentProgressSubscriptions.delete(webContentsId)
     if (mainWindow === window) {
       revokeWindowAccess()
+      computerUseOverlay.dispose()
       mainWindow = null
     }
     for (const debugWindow of contextDebugWindows.values()) debugWindow.close()

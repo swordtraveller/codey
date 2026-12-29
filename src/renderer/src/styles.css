@@ -3168,3 +3168,35 @@ h1 {
 .computer-use-evidence-images figcaption { font-weight: 600; margin-bottom: 5px; }
 .computer-use-events { margin: 12px 0 0; padding-left: 24px; }
 @media (max-width: 720px) { .computer-use-evidence-images { grid-template-columns: 1fr; } .computer-use-dialog { min-width: 0; } }
+
+.computer-use-status-bar {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 38px;
+  margin: 0 24px 10px;
+  border: 1px solid #d8e4ec;
+  border-radius: 7px;
+  padding: 0 12px;
+  background: #f7fbfe;
+  color: #3d4a52;
+  font-size: 12px;
+  box-shadow: 0 1px 3px rgb(0 0 0 / 4%);
+}
+.computer-use-status-bar strong { color: #174b6b; }
+.computer-use-status-bar.is-running { border-color: #8bc4e6; background: #eef8ff; }
+.computer-use-status-bar.is-completed { border-color: #9ed7b8; background: #f1fbf4; }
+.computer-use-status-bar.is-failed { border-color: #e3b0a9; background: #fff7f5; }
+.computer-use-status-icon {
+  width: 9px;
+  height: 9px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  background: #1683bd;
+}
+.computer-use-status-bar.is-running .computer-use-status-icon { box-shadow: 0 0 0 4px #d4efff; animation: computer-use-status-pulse 1.5s ease-in-out infinite; }
+.computer-use-status-bar.is-completed .computer-use-status-icon { background: #1c9a52; }
+.computer-use-status-bar.is-failed .computer-use-status-icon { background: #c43d2f; }
+.computer-use-status-duration { margin-left: auto; color: #687780; font-variant-numeric: tabular-nums; }
+.computer-use-status-hint { color: #6d7c84; font-size: 11px; }
+@keyframes computer-use-status-pulse { 50% { opacity: .45; transform: scale(.75); } }

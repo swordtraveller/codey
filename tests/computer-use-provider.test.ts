@@ -107,6 +107,24 @@ describe('ComputerUseToolProvider', () => {
     })
   })
 
+  it('marks only desktop actions and returns to thinking after a native failure', async () => {
+    const onOverlay = vi.fn()
+    provider = new ComputerUseToolProvider(desktop, [42], undefined, onOverlay)
+    const signal = new AbortController().signal
+    await provider.prepare(signal)
+    await provider.execute(call('computer_observe', { target_id: target.key }), signal)
+    expect(onOverlay.mock.calls.every(([update]) => update.phase !== 'acting')).toBe(true)
+    await provider.prepare(signal)
+    await provider.execute(call('computer_click', { ...point }), signal)
+    expect(onOverlay.mock.calls.some(([update]) => update.phase === 'acting')).toBe(true)
+    expect(onOverlay.mock.calls.at(-1)?.[0].phase).toBe('thinking')
+    await provider.prepare(signal)
+    desktop.request = async () => { throw new Error('focus lost') }
+    await expect(provider.execute(call('computer_type', { target_id: target.key, text: 'a' }), signal)).rejects.toThrow('focus lost')
+    expect(onOverlay.mock.calls.filter(([update]) => update.phase === 'acting')).toHaveLength(2)
+    expect(onOverlay.mock.calls.at(-1)?.[0].phase).toBe('thinking')
+  })
+
   it('passes the observed window bounds with coordinates and refreshes after an action', async () => {
     await provider.prepare(new AbortController().signal)
     const result = await provider.execute(call('computer_click', { ...point, button: 'left', count: 1 }), new AbortController().signal)

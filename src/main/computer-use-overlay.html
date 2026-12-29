@@ -1,0 +1,25 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<style>
+  :root { --accent: #1673ff; --accent-soft: rgba(22,115,255,.25); }
+  * { box-sizing: border-box; }
+  body { margin: 0; overflow: hidden; color: var(--accent); font: 600 13px "Segoe UI", sans-serif; pointer-events: none; }
+  .hud { position: fixed; top: 0; left: 50%; transform: translateX(-50%); min-width: 290px; height: 42px; padding: 0 16px; display: flex; align-items: center; justify-content: center; gap: 9px; border: 1px solid currentColor; border-top: 0; border-radius: 0 0 13px 13px; background: rgba(12,20,34,.93); box-shadow: 0 5px 22px var(--accent-soft); white-space: nowrap; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: currentColor; box-shadow: 0 0 10px currentColor; }
+  .phase-thinking .dot { animation: breathe 1.45s ease-in-out infinite alternate; }
+  .phase-thinking .hud { animation: hud-breathe 1.45s ease-in-out infinite alternate; }
+  .phase-completed { --accent: #00a86b; --accent-soft: rgba(0,168,107,.25); }
+  .phase-failed { --accent: #e5484d; --accent-soft: rgba(229,72,77,.25); }
+  .phase-acting { --accent: #1673ff; }
+  .border-only .hud { display: none; }
+  .border { position: fixed; inset: 0; border: 3px solid var(--accent); box-shadow: inset 0 0 14px var(--accent-soft), 0 0 14px var(--accent-soft); }
+  .phase-thinking .border { animation: border-breathe 1.45s ease-in-out infinite alternate; }
+  @keyframes breathe { from { opacity: .36; transform: scale(.8); } to { opacity: 1; transform: scale(1); } }
+  @keyframes hud-breathe { from { box-shadow: 0 5px 14px var(--accent-soft); } to { box-shadow: 0 5px 28px var(--accent-soft); } }
+  @keyframes border-breathe { from { opacity: .3; } to { opacity: .9; } }
+</style>
+<body class="phase-thinking">
+  <div class="hud"><span class="dot"></span><span id="label">Computer Use · 思考中</span><span id="elapsed"></span></div>
+  <div class="border"></div>
+</body>
