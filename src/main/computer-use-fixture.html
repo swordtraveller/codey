@@ -1,0 +1,53 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Codey · Computer Use 任务闭环验收</title>
+<style>
+  :root { color-scheme: light; font: 16px/1.45 system-ui, sans-serif; color: #163344; background: #f7fbff }
+  body { max-width: 900px; margin: 0 auto; padding: 28px }
+  header { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; border-bottom: 1px solid #cbd8e7; padding-bottom: 14px }
+  h1 { margin: 0; font-size: 25px }
+  .badge { color: #506a79; font-size: 13px }
+  .card { background: white; border: 1px solid #d4dfed; border-radius: 14px; padding: 20px; margin-top: 22px; box-shadow: 0 3px 16px rgb(22 51 68 / 7%) }
+  canvas { display: block; width: min(100%, 800px); height: auto; background: #f6f8fd; border: 1px solid #d4dfed; border-radius: 12px; margin: 18px 0; cursor: crosshair }
+  .row { display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap }
+  .status { font-weight: 700; font-size: 22px }
+  output { font: 700 22px/1.2 ui-monospace, monospace }
+  .hint { color: #506a79 }
+</style>
+<main>
+  <header><h1>Codey · Computer Use 任务闭环</h1><span class="badge">离线测试页面 / 不联网</span></header>
+  <section class="card">
+    <p class="hint">请使用 Codey 的真实鼠标操作点击蓝色圆形，不要通过脚本修改页面状态。</p>
+    <div class="row">
+      <strong id="status" class="status" aria-label="验收状态 等待点击">等待点击</strong>
+      <span>计数 <output id="count" aria-label="点击计数 0">0</output></span>
+    </div>
+    <canvas id="target" width="800" height="360" aria-label="点击测试区"></canvas>
+    <div class="row"><span>画布点击次数 <output id="clicks" aria-label="画布点击次数 0">0</output></span><span id="mode" class="hint"></span></div>
+  </section>
+</main>
+<script>
+  const fault = __FAULT__
+  const canvas = document.getElementById('target')
+  const ctx = canvas.getContext('2d')
+  const radius = 54
+  const x = 110 + Math.random() * 580
+  const y = 80 + Math.random() * 200
+  const squareX = canvas.width - x
+  const squareY = canvas.height - y
+  ctx.fillStyle = '#185bd5'; ctx.beginPath(); ctx.arc(x, y, radius, 0, Math.PI * 2); ctx.fill()
+  ctx.fillStyle = '#697786'; ctx.fillRect(squareX - radius, squareY - radius, radius * 2, radius * 2)
+  document.getElementById('mode').textContent = fault ? '故障夹具：提示成功但计数保持 0' : '正常夹具'
+  const status = document.getElementById('status'), count = document.getElementById('count'), clicks = document.getElementById('clicks')
+  canvas.onclick = event => {
+    const dx = event.offsetX * canvas.width / canvas.clientWidth - x
+    const dy = event.offsetY * canvas.height / canvas.clientHeight - y
+    const hit = Math.hypot(dx, dy) <= radius
+    const nextClicks = Number(clicks.textContent) + 1
+    clicks.textContent = String(nextClicks); clicks.setAttribute('aria-label', '画布点击次数 ' + nextClicks)
+    if (hit) {
+      status.textContent = '验收通过'; status.setAttribute('aria-label', '验收状态 验收通过')
+      if (!fault) { count.textContent = '1'; count.setAttribute('aria-label', '点击计数 1') }
+    } else { status.textContent = '未命中'; status.setAttribute('aria-label', '验收状态 未命中') }
+  }
+</script>

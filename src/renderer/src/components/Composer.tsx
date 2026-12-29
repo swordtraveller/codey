@@ -60,6 +60,7 @@ type ComposerProps = {
   onNetworkAccessChange: (enabled: boolean) => void
   onPreflight?: (mode: NotepadMode) => void
   onExternalEditor?: () => void
+  onComputerUse?: () => void
   onPractice?: () => void
   onObserve?: () => void
   onStop: () => void
@@ -84,6 +85,7 @@ export const Composer = memo(function Composer({
   onNetworkAccessChange,
   onPreflight,
   onExternalEditor,
+  onComputerUse,
   onPractice,
   onObserve,
   onStop,
@@ -348,6 +350,12 @@ export const Composer = memo(function Composer({
                 <Button appearance="subtle" className="attachment-menu-item" role="menuitem" type="button"
                   onClick={() => { setAttachmentMenuOpen(false); onExternalEditor() }}>
                   {t('externalEditorTitle')}
+                </Button>
+              )}
+              {onComputerUse && (
+                <Button appearance="subtle" className="attachment-menu-item" role="menuitem" type="button"
+                  onClick={() => { setAttachmentMenuOpen(false); onComputerUse() }}>
+                  {t('computerUseTitle')}
                 </Button>
               )}
               {onPractice && (

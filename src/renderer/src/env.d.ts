@@ -1,5 +1,6 @@
 import type { NotepadMode, PreflightProgress, PreflightResult } from '../../shared/notepad-preflight'
 import type { ExternalEditorProgress, ExternalEditorResult } from '../../shared/external-editor'
+import type { ComputerUseBridge } from '../../shared/computer-use-task'
 import type { PracticeEvent, PracticeMode } from '../../shared/control-practice'
 import type { ObservationStatus, WindowChoice } from '../../shared/observation'
 import type { UsageAnalytics, UsageAnalyticsQuery } from '../../shared/usage-analytics'
@@ -190,6 +191,11 @@ declare global {
       startPreflight(projectId: string, conversationId: string, id: string, mode: NotepadMode, text?: string): Promise<PreflightResult>
       stopPreflight(id: string): Promise<void>
       onPreflightProgress(listener: (id: string, state: PreflightProgress) => void): () => void
+      listComputerUseWindows: ComputerUseBridge['listComputerUseWindows']
+      createComputerUseFixture: ComputerUseBridge['createComputerUseFixture']
+      openComputerUseFixture: ComputerUseBridge['openComputerUseFixture']
+      runComputerUseTask: ComputerUseBridge['runComputerUseTask']
+      stopComputerUseTask: ComputerUseBridge['stopComputerUseTask']
       listExternalEditorWindows(projectId: string, conversationId: string): Promise<WindowChoice[]>
       startExternalEditorInsert(projectId: string, conversationId: string, choiceId: string, text: string): Promise<ExternalEditorResult>
       stopExternalEditorInsert(id: string): Promise<void>

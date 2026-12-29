@@ -1,5 +1,6 @@
 import type { NotepadMode, PreflightProgress } from '../shared/notepad-preflight'
 import type { ExternalEditorProgress, ExternalEditorResult } from '../shared/external-editor'
+import type { ComputerUseBridge } from '../shared/computer-use-task'
 import type { PracticeEvent, PracticeMode } from '../shared/control-practice'
 import type { ObservationStatus } from '../shared/observation'
 import type { UsageAnalytics, UsageAnalyticsQuery } from '../shared/usage-analytics'
@@ -257,6 +258,14 @@ contextBridge.exposeInMainWorld(
       ipcRenderer.on('external-editor:progress', handler)
       return () => ipcRenderer.removeListener('external-editor:progress', handler)
     },
+    listComputerUseWindows: (projectId: string, conversationId: string) => ipcRenderer.invoke('computer-use:list', projectId, conversationId),
+    createComputerUseFixture: (projectId: string, conversationId: string, folderId: string, relativeDirectory: string, fixture: 'normal' | 'fault') =>
+      ipcRenderer.invoke('computer-use:create', projectId, conversationId, folderId, relativeDirectory, fixture),
+    openComputerUseFixture: (projectId: string, conversationId: string, taskId: string) =>
+      ipcRenderer.invoke('computer-use:open', projectId, conversationId, taskId),
+    runComputerUseTask: (projectId: string, conversationId: string, taskId: string, choiceId: string) =>
+      ipcRenderer.invoke('computer-use:run', projectId, conversationId, taskId, choiceId),
+    stopComputerUseTask: (taskId: string) => ipcRenderer.invoke('computer-use:stop', taskId),
     authorizePractice: (projectId: string, conversationId: string, mode: PracticeMode) =>
       ipcRenderer.invoke('practice:authorize', projectId, conversationId, mode),
     readyPractice: (id: string) => ipcRenderer.invoke('practice:ready', id),

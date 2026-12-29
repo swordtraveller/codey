@@ -105,6 +105,8 @@ import { ControlPractice } from './control-practice'
 import type { NotepadMode } from '../shared/notepad-preflight'
 import type { PracticeMode } from '../shared/control-practice'
 import { windowsObservation } from './windows-observation'
+import { ComputerUseTaskControl, ComputerUseTaskError, toComputerUseResult, windowsComputerUseAdapter } from './computer-use-task'
+import type { ComputerUseResult } from '../shared/computer-use-task'
 import { captureDisplay, copyImageToClipboard, createImageAttachment, cropScreenshot } from './screenshot'
 import { closeAllPreviewWindows, closePreviewWindow, openPreviewWindow } from './preview-window'
 import { createModelConfigSnapshot, isValidModelTargetId, resolveConversationModel, resolveAuditModelTarget } from './model-config'
@@ -227,8 +229,12 @@ const externalEditor = new ExternalEditorControl(() => windowsObservation.list()
     }
   },
 })
+const computerUse = new ComputerUseTaskControl(windowsComputerUseAdapter, {
+  registerStop: controlHost.registerStop,
+  unregisterStop: controlHost.unregisterStop,
+}, error => log.error('computer-use.task.failed', { operation: 'run', error }))
 function controlActive(key?: string): boolean {
-  return practice.active(key) || preflight.active(key) || externalEditor.active(key)
+  return practice.active(key) || preflight.active(key) || externalEditor.active(key) || computerUse.active(key)
 }
 const practice = new ControlPractice({
   ...controlHost,
@@ -1214,6 +1220,7 @@ function createMainWindow(): void {
     practice.detach()
     preflight.detach()
     externalEditor.detach()
+    computerUse.detach()
   }
   window.on('blur', () => practice.interrupt())
   window.webContents.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => {
@@ -1756,6 +1763,18 @@ app.whenReady().then(async () => {
     ensureIdle(projectId, conversationId)
     return conversationKey(projectId, conversationId)
   }
+  function requireComputerUseControl(projectId: string, conversationId: string): string {
+    if (process.platform !== 'win32' || observer.authorized || !projectId || !conversationId) {
+      throw new ComputerUseTaskError('unavailable')
+    }
+    if (controlActive() || modelConfigurationSaving || getConversationState(projectId, conversationId) !== 'idle') {
+      throw new ComputerUseTaskError('busy')
+    }
+    return conversationKey(projectId, conversationId)
+  }
+  async function invokeComputerUse<T>(operation: string, action: () => Promise<T>): Promise<ComputerUseResult<T>> {
+    return toComputerUseResult(action, error => log.error('computer-use.operation.failed', { operation, error }))
+  }
   ipcMain.handle('preflight:list', (event, projectId: string, conversationId: string, mode: NotepadMode) =>
     preflight.list(requireControl(event, projectId, conversationId), mode))
   ipcMain.handle('preflight:start', (event, projectId: string, conversationId: string, id: string, mode: NotepadMode, text?: string) =>
@@ -1771,6 +1790,35 @@ app.whenReady().then(async () => {
   ipcMain.handle('external-editor:stop', (event, id: string) => {
     requireMainFrame(event)
     if (typeof id === 'string') externalEditor.stop(id)
+  })
+  ipcMain.handle('computer-use:list', (event, projectId: string, conversationId: string) => {
+    requireMainFrame(event)
+    return invokeComputerUse('list', () => computerUse.list(requireComputerUseControl(projectId, conversationId)))
+  })
+  ipcMain.handle('computer-use:create', async (event, projectId: string, conversationId: string, folderId: string, relativeDirectory: string, fixture: 'normal' | 'fault') => {
+    requireMainFrame(event)
+    return invokeComputerUse('create', async () => {
+      requireComputerUseControl(projectId, conversationId)
+      return computerUse.create(await getProjectLive(projectId, conversationId), conversationId, folderId, relativeDirectory, fixture)
+    })
+  })
+  ipcMain.handle('computer-use:open', (event, projectId: string, conversationId: string, taskId: string) => {
+    requireMainFrame(event)
+    return invokeComputerUse('open', () => {
+      requireComputerUseControl(projectId, conversationId)
+      return computerUse.open(projectId, conversationId, taskId)
+    })
+  })
+  ipcMain.handle('computer-use:run', (event, projectId: string, conversationId: string, taskId: string, choiceId: string) => {
+    requireMainFrame(event)
+    return invokeComputerUse('run', () => {
+      requireComputerUseControl(projectId, conversationId)
+      return computerUse.runTask(projectId, conversationId, taskId, choiceId)
+    })
+  })
+  ipcMain.handle('computer-use:stop', (event, taskId: string) => {
+    requireMainFrame(event)
+    if (typeof taskId === 'string') computerUse.stop(taskId)
   })
   ipcMain.handle('practice:authorize', (event, projectId: string, conversationId: string, mode: PracticeMode) => {
     return practice.authorize(requireControl(event, projectId, conversationId), String(event.sender.id), mode)
