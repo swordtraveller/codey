@@ -55,12 +55,14 @@ type ComposerProps = {
   hasProjectFolders: boolean
   interactionLocked: boolean
   networkAccessEnabled: boolean
+  computerUseEnabled: boolean
+  computerUseAvailable: boolean
   stopping: boolean
   onError: (message: string) => void
   onNetworkAccessChange: (enabled: boolean) => void
+  onComputerUseChange: (enabled: boolean) => void
   onPreflight?: (mode: NotepadMode) => void
   onExternalEditor?: () => void
-  onComputerUse?: () => void
   onPractice?: () => void
   onObserve?: () => void
   onStop: () => void
@@ -80,12 +82,14 @@ export const Composer = memo(function Composer({
   hasProjectFolders,
   interactionLocked,
   networkAccessEnabled,
+  computerUseEnabled,
+  computerUseAvailable,
   stopping,
   onError,
   onNetworkAccessChange,
+  onComputerUseChange,
   onPreflight,
   onExternalEditor,
-  onComputerUse,
   onPractice,
   onObserve,
   onStop,
@@ -352,12 +356,6 @@ export const Composer = memo(function Composer({
                   {t('externalEditorTitle')}
                 </Button>
               )}
-              {onComputerUse && (
-                <Button appearance="subtle" className="attachment-menu-item" role="menuitem" type="button"
-                  onClick={() => { setAttachmentMenuOpen(false); onComputerUse() }}>
-                  {t('computerUseTitle')}
-                </Button>
-              )}
               {onPractice && (
                 <Button appearance="subtle" className="attachment-menu-item" role="menuitem" type="button"
                   onClick={() => { setAttachmentMenuOpen(false); onPractice() }}>
@@ -449,14 +447,24 @@ export const Composer = memo(function Composer({
             </div>
           )}
         </div>
-        <Switch
-          checked={networkAccessEnabled}
-          className="network-access-switch"
-          disabled={interactionLocked}
-          label={t('networkAccess')}
-          onChange={(_, data) => onNetworkAccessChange(data.checked)}
-          title={t('networkAccessWarning')}
-        />
+        <div className="composer-capability-switches">
+          <Switch
+            checked={networkAccessEnabled}
+            className="network-access-switch"
+            disabled={interactionLocked}
+            label={t('networkAccess')}
+            onChange={(_, data) => onNetworkAccessChange(data.checked)}
+            title={t('networkAccessWarning')}
+          />
+          <Switch
+            checked={computerUseEnabled}
+            className="computer-use-switch"
+            disabled={interactionLocked || conversationWorking || !computerUseAvailable}
+            label={t('computerUseToggle')}
+            onChange={(_, data) => onComputerUseChange(data.checked)}
+            title={computerUseAvailable ? t('computerUseWarning') : t('computerUseUnavailable')}
+          />
+        </div>
       </div>
       <Textarea
         aria-label={t('developmentRequest')}

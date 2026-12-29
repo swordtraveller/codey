@@ -105,6 +105,7 @@ import { ControlPractice } from './control-practice'
 import type { NotepadMode } from '../shared/notepad-preflight'
 import type { PracticeMode } from '../shared/control-practice'
 import { windowsObservation } from './windows-observation'
+import { ComputerUseToolProvider } from './computer-use-provider'
 import { ComputerUseTaskControl, ComputerUseTaskError, toComputerUseResult, windowsComputerUseAdapter } from './computer-use-task'
 import type { ComputerUseResult } from '../shared/computer-use-task'
 import { captureDisplay, copyImageToClipboard, createImageAttachment, cropScreenshot } from './screenshot'
@@ -786,6 +787,7 @@ async function developProject(
   traceId: string = randomUUID(),
   continueFromMessageId?: string,
   observe?: Observe,
+  computerUseEnabled = false,
 ): Promise<DevelopmentResult> {
   const totalStartedAt = performance.now()
   const normalizedContent = content.trim()
@@ -982,6 +984,9 @@ async function developProject(
         error,
       }),
     )
+    const computerUseProvider = computerUseEnabled && !observe && process.platform === 'win32' && modelConfig.supportsImageInput
+      ? new ComputerUseToolProvider(undefined, [process.pid, ...BrowserWindow.getAllWindows().map(window => window.webContents.getOSProcessId())])
+      : undefined
     let result: Awaited<ReturnType<typeof develop>>
     try {
       result = await develop(
@@ -1013,6 +1018,7 @@ async function developProject(
           enabledSkills,
           enabledKnowledgeBases,
           mcpProvider,
+          computerUseProvider,
           todoProvider: createTodoToolProvider(journal, runId, taskId, agentId),
           dagProvider: createDagToolProvider(journal, runId, taskId, agentId),
           onRunEvent: async (payload) => {
@@ -1043,6 +1049,13 @@ async function developProject(
       }
     } finally {
       // Resource cleanup must not prevent persisting the turn or releasing the UI.
+      if (computerUseProvider?.close) {
+        const cleanup = new AbortController()
+        const timer = setTimeout(() => cleanup.abort(), 3000)
+        try { await abortable(Promise.resolve().then(() => computerUseProvider.close!()), cleanup.signal) }
+        catch (error) { log.warn('computer-use.provider.close.failed', { projectId, conversationId, error }) }
+        finally { clearTimeout(timer) }
+      }
       if (mcpProvider?.close) {
         const cleanup = new AbortController()
         const timer = setTimeout(() => cleanup.abort(), 3000)
@@ -1886,12 +1899,13 @@ app.whenReady().then(async () => {
   })
 
   ipcMain.handle('conversations:runtime-states', () => Object.fromEntries(conversationStates))
-  ipcMain.handle('development:send', async (event, projectId: string, conversationId: string, content: string, images: ImageAttachment[] = [], attachments: MediaAttachment[] = [], traceId?: string, continueFromMessageId?: string, observationId?: string) => {
+  ipcMain.handle('development:send', async (event, projectId: string, conversationId: string, content: string, images: ImageAttachment[] = [], attachments: MediaAttachment[] = [], traceId?: string, continueFromMessageId?: string, observationId?: string, computerUseEnabled = false) => {
     if (modelConfigurationSaving || controlActive(conversationKey(projectId, conversationId)) || getConversationState(projectId, conversationId) !== 'idle') {
       return { writtenFiles: [], error: 'A conversation round or debug operation is already running' }
     }
     const key = conversationKey(projectId, conversationId)
-    if (observationId !== undefined || observer.active(key)) requireMainFrame(event)
+    if (typeof computerUseEnabled !== 'boolean') return { writtenFiles: [], error: 'Invalid Computer Use setting' }
+    if (observationId !== undefined || observer.active(key) || computerUseEnabled) requireMainFrame(event)
     const binding = observationId ? observer.bind(key, observationId) : undefined
     if ((observationId !== undefined || observer.active(key)) && !binding) {
       return { writtenFiles: [], error: '请重新授权观察窗口 / Window authorization required' }
@@ -1922,7 +1936,7 @@ app.whenReady().then(async () => {
         publishDevelopmentProgress(event.sender, projectId, conversationId, update)
       }, signal, startedAt, (project) => {
         if (!event.sender.isDestroyed()) event.sender.send('project:updated', projectForRenderer(project))
-      }, traceId, continueFromMessageId, observe)
+      }, traceId, continueFromMessageId, observe, computerUseEnabled)
       if (!result.error && !result.stopped && !result.observationPaused) {
         void bridgeHandover.sync(getProjects).catch((error) => log.warn('bridge.sync.failed', error))
       }

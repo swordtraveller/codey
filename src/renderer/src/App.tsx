@@ -72,7 +72,6 @@ import type { ObservationStatus } from '../../shared/observation'
 import type { NotepadMode } from '../../shared/notepad-preflight'
 import { NotepadPreflightDialog } from './components/NotepadPreflightDialog'
 import { ExternalEditorDialog } from './components/ExternalEditorDialog'
-import { ComputerUseDialog } from './components/ComputerUseDialog'
 import { ControlPracticeDialog } from './components/ControlPracticeDialog'
 import { ObservationBar, ObservationPicker, type ObservationGrant } from './components/WindowObservation'
 import { Composer } from './components/Composer'
@@ -305,6 +304,7 @@ export function App(): React.JSX.Element {
   const projectModelConfigId = activeProject?.defaultModelConfigId ?? config.activeModelConfigId
   const effectiveModelConfigId = activeConversation?.modelConfigId ?? projectModelConfigId
   const effectiveModelConfig = resolveModelTarget(config, effectiveModelConfigId)
+  const computerUseAvailable = window.codey.windowObservationSupported && Boolean(effectiveModelConfig?.supportsImageInput)
   const effectiveModelMember = effectiveModelConfig?.chain[0]
   const displayedSessionModel = sessionModelDisplay?.key === activeConversationKey
     ? sessionModelDisplay
@@ -340,7 +340,17 @@ export function App(): React.JSX.Element {
   const interactionLocked = activeConversationState !== 'idle' || turnCoordinator.isBusy(activeConversationKey) || Boolean(immediateQueueMessages[activeConversationKey])
   const [notepad, setNotepad] = useState<{ key: string; mode: NotepadMode }>()
   const [externalEditorKey, setExternalEditorKey] = useState<string>()
-  const [computerUseKey, setComputerUseKey] = useState<string>()
+  const [computerUseSettings, setComputerUseSettings] = useState<Record<string, boolean>>(() => {
+    try {
+      const parsed: unknown = JSON.parse(window.localStorage.getItem('codey:computer-use-settings') ?? '{}')
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+      return Object.fromEntries(Object.entries(parsed).filter(([, value]) => typeof value === 'boolean')) as Record<string, boolean>
+    } catch { return {} }
+  })
+  const computerUseEnabled = Boolean(activeConversationKey && computerUseSettings[activeConversationKey])
+  useEffect(() => {
+    try { window.localStorage.setItem('codey:computer-use-settings', JSON.stringify(computerUseSettings)) } catch { /* The toggle still works for this session when storage is unavailable. */ }
+  }, [computerUseSettings])
   const [practiceKey, setPracticeKey] = useState<string>()
   const [pickerKey, setPickerKey] = useState<string>()
   const [grant, setGrant] = useState<ObservationGrant>()
@@ -357,7 +367,6 @@ export function App(): React.JSX.Element {
   useEffect(() => {
     setNotepad(undefined)
     setExternalEditorKey(undefined)
-    setComputerUseKey(undefined)
     setPracticeKey(undefined)
     setPickerKey(undefined)
     setGrant(current => current?.conversationKey === activeConversationKey ? current : undefined)
@@ -1329,7 +1338,7 @@ export function App(): React.JSX.Element {
         })
         beginTurn({ projectId, conversationId, userMessageId, traceId })
         window.codey.recordPerformanceTrace({ traceId, scope: 'renderer', phase: 'develop-ipc', projectId, conversationId })
-        const result = await window.codey.develop(projectId, conversationId, content, images, attachments, traceId, continueFromMessageId, observation?.id)
+        const result = await window.codey.develop(projectId, conversationId, content, images, attachments, traceId, continueFromMessageId, observation?.id, computerUseEnabled && computerUseAvailable && !observation)
         if (result.project) {
           const updatedConversation = result.project.conversations.find(
             (conversation) => conversation.id === conversationId,
@@ -1441,7 +1450,7 @@ export function App(): React.JSX.Element {
       ? t('folderDescription')
       : t('conversationDescription')
   const sortedConversationModelGroups = [...config.modelGroups].sort((a, b) => (a.name || t('unnamedModelGroup')).localeCompare(b.name || t('unnamedModelGroup')))
-  const sortedConversationModels = [...config.models].sort((a, b) => (a.name || t('unnamedModel')).localeCompare(b.name || t('unnamedModel')))
+  const sortedConversationModels = [...config.models].sort((a, b) => (a.name || t('unnamedModel')).localeCompare(b.name || t('unnamedModel')))
   const invalidAppContextConfig = !isValidContextConfig(configDraft.contextManagement)
   const invalidGlobalCommandReview = !validateCommandReviewConfig(configDraft.commandReviewGlobal)
   const invalidGlobalAgentLimits = !isValidAgentLimits(configDraft.agentLimitsGlobal)
@@ -1825,10 +1834,6 @@ export function App(): React.JSX.Element {
             <ExternalEditorDialog key={`external-editor:${externalEditorKey}`} projectId={activeProject.id} conversationId={activeConversation.id}
               onClose={() => setExternalEditorKey(undefined)} />
           )}
-          {computerUseKey === activeConversationKey && activeProject && activeConversation && !observation && !interactionLocked && (
-            <ComputerUseDialog key={`computer-use:${computerUseKey}`} projectId={activeProject.id} conversationId={activeConversation.id}
-              project={activeProject} onClose={() => setComputerUseKey(undefined)} />
-          )}
           {practiceKey && practiceKey === activeConversationKey && activeProject && activeConversation && !observation && !interactionLocked && (
             <ControlPracticeDialog key={`practice:${practiceKey}`} projectId={activeProject.id} conversationId={activeConversation.id}
               onClose={() => setPracticeKey(undefined)} />
@@ -1836,8 +1841,6 @@ export function App(): React.JSX.Element {
           <Composer
             onExternalEditor={window.codey.windowObservationSupported && !observation && !activeQueue.length
               ? () => setExternalEditorKey(activeConversationKey) : undefined}
-            onComputerUse={window.codey.windowObservationSupported && !observation && !activeQueue.length
-              ? () => setComputerUseKey(activeConversationKey) : undefined}
             onPreflight={window.codey.windowObservationSupported && !observation && !activeQueue.length
               ? mode => setNotepad({ key: activeConversationKey, mode }) : undefined}
             onPractice={window.codey.windowObservationSupported && !observation && !activeQueue.length
@@ -1857,6 +1860,12 @@ export function App(): React.JSX.Element {
             hasProjectFolders={Boolean(activeProject?.folders.length)}
             interactionLocked={interactionLocked && !conversationWorking}
             networkAccessEnabled={config.networkAccessEnabled}
+            computerUseEnabled={computerUseEnabled}
+            computerUseAvailable={computerUseAvailable && !observation}
+            onComputerUseChange={(enabled) => {
+              if (!activeConversationKey) return
+              setComputerUseSettings(current => ({ ...current, [activeConversationKey]: enabled }))
+            }}
             stopping={stopping}
             onError={setError}
             onNetworkAccessChange={(enabled) => void setNetworkAccess(enabled)}

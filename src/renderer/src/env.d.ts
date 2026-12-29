@@ -186,6 +186,7 @@ declare global {
         traceId?: string,
         continueFromMessageId?: string,
         observationId?: string,
+        computerUseEnabled?: boolean,
       ): Promise<DevelopmentResult>
       listNotepads(projectId: string, conversationId: string, mode: NotepadMode): Promise<WindowChoice[]>
       startPreflight(projectId: string, conversationId: string, id: string, mode: NotepadMode, text?: string): Promise<PreflightResult>

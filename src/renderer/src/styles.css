@@ -1337,31 +1337,54 @@ h1 {
 }
 
 .composer-side-controls {
-  display: flex;
-  flex: 0 0 108px;
-  flex-direction: column;
+  display: grid;
+  flex: 0 1 auto;
+  width: max-content;
+  max-width: 100%;
+  min-width: 0;
+  grid-template-columns: max-content;
+  grid-template-rows: repeat(3, minmax(0, 1fr));
   align-self: flex-end;
-  gap: 4px;
   height: var(--composer-control-height);
 }
 
-.attachment-menu,
-.network-access-switch {
+.attachment-menu {
+  grid-column: 1;
+  grid-row: 1;
   position: relative;
-  flex: 1;
+  width: 42px;
   min-height: 0;
 }
 
 .attachment-menu > button {
-  width: 100%;
+  width: 42px;
   min-height: 0;
   height: 100%;
 }
 
-.network-access-switch {
+.composer-capability-switches {
+  grid-column: 1;
+  grid-row: 2 / span 2;
+  display: grid;
+  grid-template-rows: repeat(2, minmax(0, 1fr));
+  align-items: center;
+  gap: 0;
   min-width: 0;
-  overflow: hidden;
-  font-size: 11px;
+  min-height: 0;
+  overflow: visible;
+}
+
+.network-access-switch,
+.computer-use-switch {
+  flex: 0 0 auto;
+  width: max-content;
+  min-width: max-content;
+  font-size: 12px;
+}
+
+.network-access-switch .fui-Switch__label,
+.computer-use-switch .fui-Switch__label {
+  white-space: nowrap;
 }
 
 .composer > button {
@@ -1555,6 +1578,14 @@ h1 {
 .dialog-error {
   margin: 0;
   color: #bc2f32;
+}
+
+@media (max-width: 560px) {
+  .composer-side-controls {
+    flex-basis: 100%;
+    min-width: 0;
+    height: var(--composer-control-height);
+  }
 }
 
 @media (max-width: 760px) {

@@ -1,8 +1,16 @@
 import type { ToolCall } from './tools'
+import type { ImageAttachment } from '../shared/image-attachments'
+
+export type AgentToolFrame = {
+  image: ImageAttachment
+  title: string
+  controls: string
+}
 
 export type AgentToolProvider = {
   tools: object[]
   execute(toolCall: ToolCall, signal?: AbortSignal): Promise<string | undefined>
+  prepare?(signal: AbortSignal): Promise<AgentToolFrame | undefined>
   close?(): Promise<void>
   instructions?: string
 }

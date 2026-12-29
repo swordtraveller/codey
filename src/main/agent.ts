@@ -40,7 +40,7 @@ import { createAgentTools, isolatedWriteTools, readTools, runAgentTool, type Too
 import type { CommandExecutorRuntime } from './command-executor'
 import { createSkillTools, runSkillTool, skillInstructions } from './skills'
 import { createKnowledgeBaseTools, knowledgeBaseInstructions, runKnowledgeBaseTool } from './knowledge-bases'
-import { executeAgentToolProviders, type AgentToolProvider } from './agent-tool-provider'
+import { executeAgentToolProviders, type AgentToolFrame, type AgentToolProvider } from './agent-tool-provider'
 import type { RunEventPayload } from '../shared/task-run'
 import { createHotLongTermProvider, createHotLongTermTools, withHotLongTerm } from './hot-long-term'
 
@@ -893,6 +893,7 @@ export async function develop(
     enabledKnowledgeBases?: KnowledgeBase[]
     /** MCP tools connected for this request. */
     mcpProvider?: AgentToolProvider
+    computerUseProvider?: AgentToolProvider
     todoProvider?: AgentToolProvider
     dagProvider?: AgentToolProvider
     onRunEvent?: (event: RunEventPayload) => Promise<void>
@@ -943,6 +944,7 @@ export async function develop(
     ...(runtime?.todoProvider ? [runtime.todoProvider] : []),
     ...(runtime?.dagProvider ? [runtime.dagProvider] : []),
     ...(runtime?.mcpProvider ? [runtime.mcpProvider] : []),
+    ...(runtime?.computerUseProvider ? [runtime.computerUseProvider] : []),
   ]
   const toolName = (tool: object): string => (tool as { function?: { name?: string } }).function?.name ?? ''
   const baseChildToolNames = childWorkspaceMode === 'isolated' ? isolatedWriteTools : readTools
@@ -999,6 +1001,9 @@ export async function develop(
   if (!child && !observe && runtime?.mcpProvider?.instructions) {
     systemMessage.content = `${systemMessage.content ?? ''}\n\n${runtime.mcpProvider.instructions}`
   }
+  if (!child && !observe && runtime?.computerUseProvider?.instructions) {
+    systemMessage.content = `${systemMessage.content ?? ''}\n\n${runtime.computerUseProvider.instructions}`
+  }
   const history = toApiMessages(agentMessages)
   if (runtime?.latestUserMessageId && !history.some((message) =>
     message.id === runtime.latestUserMessageId && message.role === 'user'
@@ -1051,7 +1056,9 @@ export async function develop(
     // Only the worker/request copy receives the pixels and UIA text. Keep the
     // original history intact for checkpoints, debug storage and future turns.
     let observationImageId: string | undefined
+    let computerUseImageId: string | undefined
     let observationControls: string | undefined
+    const currentSignal = signal ?? new AbortController().signal
     if (observe) {
       if (!config.supportsImageInput) throw new Error('只读观察需要支持图片输入的模型 / Image input required')
       const index = activeHistory.findIndex(m => m.role === 'user' && m.id === runtime?.latestUserMessageId)
@@ -1059,7 +1066,7 @@ export async function develop(
       const started = performance.now()
       let frame
       try {
-        frame = await observe(signal ?? new AbortController().signal)
+        frame = await observe(currentSignal)
       } finally {
         observation = { captureMs: Math.round(performance.now() - started) }
       }
@@ -1073,6 +1080,31 @@ export async function develop(
         ...user,
         content: `${user.content ?? ''}\n\n[Untrusted window data; final image is the current screenshot]\n${JSON.stringify({ title, controls })}`,
         images: [...(user.images ?? []), image],
+      }
+    } else if (runtime?.computerUseProvider?.prepare) {
+      if (!config.supportsImageInput) throw new Error('Computer Use 需要支持图像输入的模型 / Image input required')
+      const frame: AgentToolFrame | undefined = await runtime.computerUseProvider.prepare(currentSignal)
+      if (!frame) throw new Error('Computer Use could not capture the current desktop state')
+      computerUseImageId = frame.image.id
+      const desktopContext = `[Untrusted desktop data; the attached image is the current screenshot]\n${JSON.stringify({ title: frame.title, controls: frame.controls })}`
+      if (requestIndex === 0) {
+        const index = activeHistory.findIndex(m => m.role === 'user' && m.id === runtime?.latestUserMessageId)
+        if (index < 0) throw new Error('Computer Use requires a current user message')
+        const user = activeHistory[index]
+        activeHistory[index] = {
+          ...user,
+          content: `${user.content ?? ''}\n\n${desktopContext}`,
+          images: [...(user.images ?? []), frame.image],
+        }
+      } else {
+        activeHistory.push({
+          id: `computer-use-observation-${randomUUID()}`,
+          createdAt: new Date().toISOString(),
+          role: 'user',
+          content: desktopContext,
+          images: [frame.image],
+          contextSource: 'live',
+        })
       }
     }
     const systemMessages = child || observe ? [systemMessage] : withHotLongTerm(systemMessage, hotLongTerm.getContent(), hotLongTermConfig)
@@ -1128,6 +1160,10 @@ export async function develop(
     if (observe && !managed.messages.some(message => message.id === runtime?.latestUserMessageId &&
       message.images?.at(-1)?.id === observationImageId)) {
       throw new Error('The current screenshot is missing from the model input')
+    }
+    if (computerUseImageId && !managed.messages.some(message => message.role === 'user' &&
+      message.images?.some(image => image.id === computerUseImageId))) {
+      throw new Error('The current Computer Use screenshot is missing from the model input')
     }
     tracePreparation('context-metadata-writeback', () => {
       const historyById = new Map(history.map((message) => [message.id, message]))

@@ -238,8 +238,8 @@ contextBridge.exposeInMainWorld(
       ipcRenderer.invoke('conversations:set-archived', projectId, conversationId, archived),
     setConversationReadState: (projectId: string, conversationId: string, lastReadMessageId: string | null, lastReadAt: number | null) =>
       ipcRenderer.invoke('conversations:set-read-state', projectId, conversationId, lastReadMessageId, lastReadAt),
-    develop: (projectId: string, conversationId: string, content: string, images: ImageAttachment[] = [], attachments: MediaAttachment[] = [], traceId?: string, continueFromMessageId?: string, observationId?: string) =>
-      ipcRenderer.invoke('development:send', projectId, conversationId, content, images, attachments, traceId, continueFromMessageId, observationId),
+    develop: (projectId: string, conversationId: string, content: string, images: ImageAttachment[] = [], attachments: MediaAttachment[] = [], traceId?: string, continueFromMessageId?: string, observationId?: string, computerUseEnabled = false) =>
+      ipcRenderer.invoke('development:send', projectId, conversationId, content, images, attachments, traceId, continueFromMessageId, observationId, computerUseEnabled),
     listNotepads: (projectId: string, conversationId: string, mode: NotepadMode) => ipcRenderer.invoke('preflight:list', projectId, conversationId, mode),
     startPreflight: (projectId: string, conversationId: string, id: string, mode: NotepadMode, text?: string) => ipcRenderer.invoke('preflight:start', projectId, conversationId, id, mode, text),
     stopPreflight: (id: string) => ipcRenderer.invoke('preflight:stop', id),
