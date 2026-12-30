@@ -453,6 +453,8 @@ export const Composer = memo(function Composer({
             className="network-access-switch"
             disabled={interactionLocked}
             label={t('networkAccess')}
+            labelPosition="before"
+            size="small"
             onChange={(_, data) => onNetworkAccessChange(data.checked)}
             title={t('networkAccessWarning')}
           />
@@ -461,6 +463,8 @@ export const Composer = memo(function Composer({
             className="computer-use-switch"
             disabled={interactionLocked || conversationWorking || !computerUseAvailable}
             label={t('computerUseToggle')}
+            labelPosition="before"
+            size="small"
             onChange={(_, data) => onComputerUseChange(data.checked)}
             title={computerUseAvailable ? t('computerUseWarning') : t('computerUseUnavailable')}
           />

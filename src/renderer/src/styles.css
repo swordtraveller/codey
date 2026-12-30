@@ -1352,14 +1352,14 @@ h1 {
   grid-column: 1;
   grid-row: 1;
   position: relative;
-  width: 42px;
   min-height: 0;
 }
 
 .attachment-menu > button {
-  width: 42px;
+  width: 100%;
   min-height: 0;
   height: 100%;
+  padding-block: 0;
 }
 
 .composer-capability-switches {
@@ -1374,17 +1374,21 @@ h1 {
   overflow: visible;
 }
 
-.network-access-switch,
-.computer-use-switch {
-  flex: 0 0 auto;
-  width: max-content;
-  min-width: max-content;
-  font-size: 12px;
+.composer-capability-switches .fui-Switch {
+  height: 100%;
+  align-items: center;
+  justify-content: space-between;
 }
 
-.network-access-switch .fui-Switch__label,
-.computer-use-switch .fui-Switch__label {
+.composer-capability-switches .fui-Switch__label {
+  padding: 0 14px 0 2px;
+  font-size: var(--fontSizeBase300);
+  line-height: var(--lineHeightBase300);
   white-space: nowrap;
+}
+
+.composer-capability-switches .fui-Switch__indicator {
+  margin: 0 2px;
 }
 
 .composer > button {
