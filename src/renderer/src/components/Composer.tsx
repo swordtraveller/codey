@@ -1,7 +1,6 @@
 import { Button, Switch, Textarea } from '@fluentui/react-components'
 import { memo, useEffect, useRef, useState, type ChangeEvent, type ClipboardEvent, type FormEvent } from 'react'
 import { useTranslation } from 'react-i18next'
-import { notepadModes, type NotepadMode } from '../../../shared/notepad-preflight'
 import type { ImageAttachment, ImageMediaType, MediaAttachment, MediaKind } from '../../../shared/types'
 import { maximumImageAttachmentBytes, maximumImageAttachments, supportedImageMediaTypes } from '../../../shared/image-attachments'
 import {
@@ -61,10 +60,6 @@ type ComposerProps = {
   onError: (message: string) => void
   onNetworkAccessChange: (enabled: boolean) => void
   onComputerUseChange: (enabled: boolean) => void
-  onPreflight?: (mode: NotepadMode) => void
-  onExternalEditor?: () => void
-  onPractice?: () => void
-  onObserve?: () => void
   onStop: () => void
   onSubmit: (content: string, images: ImageAttachment[], attachments: MediaAttachment[]) => boolean
 }
@@ -88,10 +83,6 @@ export const Composer = memo(function Composer({
   onError,
   onNetworkAccessChange,
   onComputerUseChange,
-  onPreflight,
-  onExternalEditor,
-  onPractice,
-  onObserve,
   onStop,
   onSubmit,
 }: ComposerProps): React.JSX.Element {
@@ -344,30 +335,6 @@ export const Composer = memo(function Composer({
           </Button>
           {attachmentMenuOpen && (
             <div className="attachment-menu-popover" role="menu">
-              {onPreflight && notepadModes.map(mode => (
-                <Button key={mode} appearance="subtle" className="attachment-menu-item" role="menuitem" type="button"
-                  onClick={() => { setAttachmentMenuOpen(false); onPreflight(mode) }}>
-                  {t(mode === 'focus' ? 'preflightTitle' : `${mode}Title`)}
-                </Button>
-              ))}
-              {onExternalEditor && (
-                <Button appearance="subtle" className="attachment-menu-item" role="menuitem" type="button"
-                  onClick={() => { setAttachmentMenuOpen(false); onExternalEditor() }}>
-                  {t('externalEditorTitle')}
-                </Button>
-              )}
-              {onPractice && (
-                <Button appearance="subtle" className="attachment-menu-item" role="menuitem" type="button"
-                  onClick={() => { setAttachmentMenuOpen(false); onPractice() }}>
-                  {t('practiceTitle')}
-                </Button>
-              )}
-              {onObserve && (
-                <Button appearance="subtle" className="attachment-menu-item" role="menuitem" type="button"
-                  onClick={() => { setAttachmentMenuOpen(false); onObserve() }}>
-                  {t('observeWindow')}
-                </Button>
-              )}
               <Button
                 appearance="subtle"
                 className="attachment-menu-item" disabled={!supportsImageInput}

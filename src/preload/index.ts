@@ -1,8 +1,3 @@
-import type { NotepadMode, PreflightProgress } from '../shared/notepad-preflight'
-import type { ExternalEditorProgress, ExternalEditorResult } from '../shared/external-editor'
-import type { ComputerUseBridge } from '../shared/computer-use-task'
-import type { PracticeEvent, PracticeMode } from '../shared/control-practice'
-import type { ObservationStatus } from '../shared/observation'
 import type { UsageAnalytics, UsageAnalyticsQuery } from '../shared/usage-analytics'
 import type { MessageNavigationEntry, MessageNavigationTarget } from '../shared/message-navigation'
 import type { CodeReadViewerData } from '../shared/code-reading'
@@ -238,55 +233,9 @@ contextBridge.exposeInMainWorld(
       ipcRenderer.invoke('conversations:set-archived', projectId, conversationId, archived),
     setConversationReadState: (projectId: string, conversationId: string, lastReadMessageId: string | null, lastReadAt: number | null) =>
       ipcRenderer.invoke('conversations:set-read-state', projectId, conversationId, lastReadMessageId, lastReadAt),
-    develop: (projectId: string, conversationId: string, content: string, images: ImageAttachment[] = [], attachments: MediaAttachment[] = [], traceId?: string, continueFromMessageId?: string, observationId?: string, computerUseEnabled = false) =>
-      ipcRenderer.invoke('development:send', projectId, conversationId, content, images, attachments, traceId, continueFromMessageId, observationId, computerUseEnabled),
-    listNotepads: (projectId: string, conversationId: string, mode: NotepadMode) => ipcRenderer.invoke('preflight:list', projectId, conversationId, mode),
-    startPreflight: (projectId: string, conversationId: string, id: string, mode: NotepadMode, text?: string) => ipcRenderer.invoke('preflight:start', projectId, conversationId, id, mode, text),
-    stopPreflight: (id: string) => ipcRenderer.invoke('preflight:stop', id),
-    onPreflightProgress: (listener: (id: string, state: PreflightProgress) => void) => {
-      const handler = (_event: Electron.IpcRendererEvent, id: string, state: PreflightProgress) => listener(id, state)
-      ipcRenderer.on('preflight:progress', handler)
-      return () => ipcRenderer.removeListener('preflight:progress', handler)
-    },
-    listExternalEditorWindows: (projectId: string, conversationId: string) =>
-      ipcRenderer.invoke('external-editor:list', projectId, conversationId),
-    startExternalEditorInsert: (projectId: string, conversationId: string, id: string, text: string) =>
-      ipcRenderer.invoke('external-editor:start', projectId, conversationId, id, text),
-    stopExternalEditorInsert: (id: string) => ipcRenderer.invoke('external-editor:stop', id),
-    onExternalEditorProgress: (listener: (id: string, state: ExternalEditorProgress) => void) => {
-      const handler = (_event: Electron.IpcRendererEvent, id: string, state: ExternalEditorProgress) => listener(id, state)
-      ipcRenderer.on('external-editor:progress', handler)
-      return () => ipcRenderer.removeListener('external-editor:progress', handler)
-    },
-    listComputerUseWindows: (projectId: string, conversationId: string) => ipcRenderer.invoke('computer-use:list', projectId, conversationId),
-    createComputerUseFixture: (projectId: string, conversationId: string, folderId: string, relativeDirectory: string, fixture: 'normal' | 'fault') =>
-      ipcRenderer.invoke('computer-use:create', projectId, conversationId, folderId, relativeDirectory, fixture),
-    openComputerUseFixture: (projectId: string, conversationId: string, taskId: string) =>
-      ipcRenderer.invoke('computer-use:open', projectId, conversationId, taskId),
-    runComputerUseTask: (projectId: string, conversationId: string, taskId: string, choiceId: string) =>
-      ipcRenderer.invoke('computer-use:run', projectId, conversationId, taskId, choiceId),
-    stopComputerUseTask: (taskId: string) => ipcRenderer.invoke('computer-use:stop', taskId),
-    authorizePractice: (projectId: string, conversationId: string, mode: PracticeMode) =>
-      ipcRenderer.invoke('practice:authorize', projectId, conversationId, mode),
-    readyPractice: (id: string) => ipcRenderer.invoke('practice:ready', id),
-    acknowledgePractice: (id: string, sequence: number, verified: boolean) => ipcRenderer.invoke('practice:ack', id, sequence, verified),
-    stopPractice: (id: string, interrupted: boolean) => ipcRenderer.invoke('practice:stop', id, interrupted),
-    detachPractice: (id: string) => ipcRenderer.invoke('practice:detach', id),
-    onPracticeEvent: (listener: (event: PracticeEvent) => void) => {
-      const handler = (_event: Electron.IpcRendererEvent, data: PracticeEvent) => listener(data)
-      ipcRenderer.on('practice:event', handler)
-      return () => ipcRenderer.removeListener('practice:event', handler)
-    },
-    windowObservationSupported: process.platform === 'win32',
-    listObservationWindows: () => ipcRenderer.invoke('observation:list'),
-    authorizeObservation: (projectId: string, conversationId: string, choice: string, replaceId?: string) =>
-      ipcRenderer.invoke('observation:authorize', projectId, conversationId, choice, replaceId),
-    revokeObservation: (id: string) => ipcRenderer.invoke('observation:revoke', id),
-    onObservationStatus: (listener: (status: ObservationStatus) => void) => {
-      const handler = (_event: Electron.IpcRendererEvent, status: ObservationStatus) => listener(status)
-      ipcRenderer.on('observation:status', handler)
-      return () => ipcRenderer.removeListener('observation:status', handler)
-    },
+    develop: (projectId: string, conversationId: string, content: string, images: ImageAttachment[] = [], attachments: MediaAttachment[] = [], traceId?: string, continueFromMessageId?: string, computerUseEnabled = false) =>
+      ipcRenderer.invoke('development:send', projectId, conversationId, content, images, attachments, traceId, continueFromMessageId, computerUseEnabled),
+    computerUseSupported: process.platform === 'win32',
     screenshot: (hideWindow: boolean) => ipcRenderer.invoke('clipboard:screenshot', hideWindow),
     onScreenshotSource: (listener: (source: ScreenshotSource) => void) => {
       const handler = (_event: Electron.IpcRendererEvent, source: ScreenshotSource) => listener(source)

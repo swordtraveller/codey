@@ -2,28 +2,14 @@ import { modelUsageTotal } from './model-usage'
 import type { TaskRunEvent } from './task-run'
 import type { ConversationTurnRecord } from './types'
 
-export function turnOutcome(stopped?: boolean, error?: string, observationPaused?: boolean): { result: Exclude<ConversationTurnRecord['result'], 'processing'>; error?: string } {
+export function turnOutcome(stopped?: boolean, error?: string): { result: Exclude<ConversationTurnRecord['result'], 'processing'>; error?: string } {
   if (stopped) return { result: 'stopped' }
-  if (!error) return { result: observationPaused ? 'observationPaused' : 'normal' }
+  if (!error) return { result: 'normal' }
   return { result: /timed out|timeout|超时/i.test(error) ? 'timeout' : 'other', error }
 }
 
-/** Observation requests are sequential. Include retries, not local preparation or backoff. */
-export function observationModelMs(events: readonly TaskRunEvent[], runId: string): number | undefined {
-  const attempts = new Map<string, number | undefined>()
-  for (const event of events) {
-    if (event.runId === runId && event.type === 'model-call') attempts.set(event.callId, event.durationMs)
-  }
-  let ms = 0
-  for (const duration of attempts.values()) {
-    if (duration === undefined) return undefined
-    ms += duration
-  }
-  return Math.round(ms)
-}
-
 /** Each attempt reports cumulative usage. Only its last terminal event counts. */
-export function turnTokenUsage(events: readonly TaskRunEvent[], runId: string, observationPaused = false): ConversationTurnRecord['tokenUsage'] {
+export function turnTokenUsage(events: readonly TaskRunEvent[], runId: string): ConversationTurnRecord['tokenUsage'] {
   const calls = new Map<string, number | undefined>()
   for (let i = events.length - 1; i >= 0; i--) {
     const event = events[i]
@@ -38,7 +24,7 @@ export function turnTokenUsage(events: readonly TaskRunEvent[], runId: string, o
     if (count === undefined) partial = true
     else totalTokens += count
   }
-  if (!calls.size && !observationPaused) return undefined
+  if (!calls.size) return undefined
   if (partial && !totalTokens) return undefined
   return { totalTokens, partial }
 }

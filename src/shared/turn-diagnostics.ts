@@ -91,11 +91,6 @@ export function turnDiagnostics(journal: readonly TaskRunEvent[], runId: string)
       retained += call.reservedTokens ?? 0
     }
   }
-  if (!calls.size && events.some(e => e.type === 'run-finished' && e.status === 'observationPaused')) {
-    const zero = { inputTokens: 0, outputTokens: 0, totalTokens: 0 }
-    Object.assign(totals, zero)
-    Object.assign(agents.get(root)!.usage, zero)
-  }
   const header = [
     `# turn.agents: ${agents.size}`, `# turn.children: ${agents.size - 1}`, `# turn.max_concurrent_children: ${peak}`,
     `# turn.usage: ${JSON.stringify({ ...totals, missingTotals: missing })}`,

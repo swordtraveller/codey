@@ -680,14 +680,13 @@ export type DevelopmentTimelineItem =
   | { type: 'compression'; compression: ContextCompressionNotice }
   | { type: 'model-request'; event: ModelRequestEvent }
 
-export type ConversationTurnResult = 'processing' | 'normal' | 'timeout' | 'other' | 'stopped' | 'observationPaused'
+export type ConversationTurnResult = 'processing' | 'normal' | 'timeout' | 'other' | 'stopped'
 
 export type ConversationTurnRecord = {
   runId?: string
   taskId?: string
   continuedFromRunId?: string
   computerUse?: boolean
-  observation?: import('./observation').ObservationMetrics
   tokenUsage?: { totalTokens: number; partial: boolean }
   startedAt: number
   endedAt?: number
@@ -980,7 +979,6 @@ export type DevelopmentProgressState = {
 }
 
 export type DevelopmentResult = {
-  observationPaused?: boolean
   project?: Project
   writtenFiles: string[]
   stopped?: boolean

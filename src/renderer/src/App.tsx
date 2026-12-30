@@ -68,12 +68,6 @@ import { getSettingsChanges } from './settings-changes'
 import { SkillsSettingsPanel } from './components/SkillsSettingsPanel'
 import { KnowledgeBaseSettingsPanel } from './components/KnowledgeBaseSettingsPanel'
 import { AppPreferencesPanel } from './components/AppPreferencesPanel'
-import type { ObservationStatus } from '../../shared/observation'
-import type { NotepadMode } from '../../shared/notepad-preflight'
-import { NotepadPreflightDialog } from './components/NotepadPreflightDialog'
-import { ExternalEditorDialog } from './components/ExternalEditorDialog'
-import { ControlPracticeDialog } from './components/ControlPracticeDialog'
-import { ObservationBar, ObservationPicker, type ObservationGrant } from './components/WindowObservation'
 import { Composer } from './components/Composer'
 import { ComputerUseStatusBar } from './components/ComputerUseStatusBar'
 import { useConversationRuntime } from './hooks/useConversationRuntime'
@@ -305,7 +299,7 @@ export function App(): React.JSX.Element {
   const projectModelConfigId = activeProject?.defaultModelConfigId ?? config.activeModelConfigId
   const effectiveModelConfigId = activeConversation?.modelConfigId ?? projectModelConfigId
   const effectiveModelConfig = resolveModelTarget(config, effectiveModelConfigId)
-  const computerUseAvailable = window.codey.windowObservationSupported && Boolean(effectiveModelConfig?.supportsImageInput)
+  const computerUseAvailable = window.codey.computerUseSupported && Boolean(effectiveModelConfig?.supportsImageInput)
   const effectiveModelMember = effectiveModelConfig?.chain[0]
   const displayedSessionModel = sessionModelDisplay?.key === activeConversationKey
     ? sessionModelDisplay
@@ -339,8 +333,6 @@ export function App(): React.JSX.Element {
     ? conversationStates[activeConversationKey] ?? 'idle'
     : 'idle'
   const interactionLocked = activeConversationState !== 'idle' || turnCoordinator.isBusy(activeConversationKey) || Boolean(immediateQueueMessages[activeConversationKey])
-  const [notepad, setNotepad] = useState<{ key: string; mode: NotepadMode }>()
-  const [externalEditorKey, setExternalEditorKey] = useState<string>()
   const [computerUseSettings, setComputerUseSettings] = useState<Record<string, boolean>>(() => {
     try {
       const parsed: unknown = JSON.parse(window.localStorage.getItem('codey:computer-use-settings') ?? '{}')
@@ -352,29 +344,6 @@ export function App(): React.JSX.Element {
   useEffect(() => {
     try { window.localStorage.setItem('codey:computer-use-settings', JSON.stringify(computerUseSettings)) } catch { /* The toggle still works for this session when storage is unavailable. */ }
   }, [computerUseSettings])
-  const [practiceKey, setPracticeKey] = useState<string>()
-  const [pickerKey, setPickerKey] = useState<string>()
-  const [grant, setGrant] = useState<ObservationGrant>()
-  const observation = grant?.conversationKey === activeConversationKey ? grant : undefined
-  const [lastObservation, setLastObservation] = useState<ObservationStatus>()
-  const observationStatus = lastObservation?.id === observation?.id ? lastObservation : undefined
-  useLayoutEffect(() => {
-    setLastObservation(undefined)
-    if (!observation) return
-    return window.codey.onObservationStatus(next => {
-      if (next.id === observation.id) setLastObservation(next)
-    })
-  }, [observation])
-  useEffect(() => {
-    setNotepad(undefined)
-    setExternalEditorKey(undefined)
-    setPracticeKey(undefined)
-    setPickerKey(undefined)
-    setGrant(current => current?.conversationKey === activeConversationKey ? current : undefined)
-  }, [activeConversationKey])
-  useLayoutEffect(() => {
-    if (grant) return () => { void window.codey.revokeObservation(grant.id) }
-  }, [grant])
   const activeQueue = activeConversationKey ? messageQueues[activeConversationKey] ?? [] : []
 
   const projectSettings = useProjectSettings({
@@ -424,12 +393,12 @@ export function App(): React.JSX.Element {
       effectiveModelConfig.modelMaxContext,
     ))
   const modelIssue = activeProject && activeConversation ? modelReadinessIssue(config, activeProject, activeConversation) : null
-  const canSend = Boolean(!observationStatus?.unavailable && !modelIssue && messageHistory.loaded && configured && activeProject?.folders.length && activeConversation && !interactionLocked && !conversationContextConfigInvalid)
-  const queueEnabled = Boolean(!observation && !modelIssue && messageHistory.loaded && configured && activeProject?.folders.length && activeConversation && conversationWorking && !conversationContextConfigInvalid)
+  const canSend = Boolean(!modelIssue && messageHistory.loaded && configured && activeProject?.folders.length && activeConversation && !interactionLocked && !conversationContextConfigInvalid)
+  const queueEnabled = Boolean(!modelIssue && messageHistory.loaded && configured && activeProject?.folders.length && activeConversation && conversationWorking && !conversationContextConfigInvalid)
   const lastUserMessage = activeConversation
     ? [...activeConversation.messages].reverse().find((message) => message.role === 'user')
     : undefined
-  const lastUserMessageId = !observation && activeConversationState === 'idle' ? lastUserMessage?.id : undefined
+  const lastUserMessageId = activeConversationState === 'idle' ? lastUserMessage?.id : undefined
   const computerUseTurn = conversationTurn?.computerUse === true
     ? conversationTurn
     : lastUserMessage?.turn?.computerUse === true
@@ -439,7 +408,7 @@ export function App(): React.JSX.Element {
         : undefined
   const computerUseTurnActive = conversationWorking && (conversationTurn?.computerUse === true || computerUseEnabled)
   const continueConversation = (): void => {
-    if (!lastUserMessage || !canSend || observation) return
+    if (!lastUserMessage || !canSend) return
     const prompts = [t('continuePromptAbnormal'), t('continuePromptNormal')]
     const lastTurn = lastUserMessage.turn
       ?? (conversationTurn?.userMessageId === lastUserMessage.id ? conversationTurn : undefined)
@@ -1345,9 +1314,9 @@ export function App(): React.JSX.Element {
           traceId, scope: 'renderer', phase: 'user-message-published', projectId, conversationId,
           durationMs: performance.now() - sendStartedAt, data: { contentChars: content.length, imageCount: images.length, attachmentCount: attachments.length },
         })
-        beginTurn({ projectId, conversationId, userMessageId, traceId, computerUse: computerUseEnabled && computerUseAvailable && !observation })
+        beginTurn({ projectId, conversationId, userMessageId, traceId, computerUse: computerUseEnabled && computerUseAvailable })
         window.codey.recordPerformanceTrace({ traceId, scope: 'renderer', phase: 'develop-ipc', projectId, conversationId })
-        const result = await window.codey.develop(projectId, conversationId, content, images, attachments, traceId, continueFromMessageId, observation?.id, computerUseEnabled && computerUseAvailable && !observation)
+        const result = await window.codey.develop(projectId, conversationId, content, images, attachments, traceId, continueFromMessageId, computerUseEnabled && computerUseAvailable)
         if (result.project) {
           const updatedConversation = result.project.conversations.find(
             (conversation) => conversation.id === conversationId,
@@ -1357,7 +1326,7 @@ export function App(): React.JSX.Element {
           if (updatedUserMessage?.id) updateTurnUserMessage(conversationKey, updatedUserMessage.id)
           replaceProject(result.project)
         }
-        finishTurn(conversationKey, turnOutcome(result.stopped, result.error, result.observationPaused))
+        finishTurn(conversationKey, turnOutcome(result.stopped, result.error))
         if (result.error && conversationKey === activeConversationKeyRef.current) {
           const files = result.writtenFiles.length
             ? t('filesWritten', { count: result.writtenFiles.length })
@@ -1818,48 +1787,7 @@ export function App(): React.JSX.Element {
 
           {error && <p className="composer-error" role="alert">{error}</p>}
           {modelIssue && <p className="composer-error" role="alert">{t(modelIssue)}</p>}
-          {pickerKey && pickerKey === activeConversationKey && activeProject && activeConversation && (
-            <ObservationPicker
-              replaceId={observation?.id}
-              projectId={activeProject.id}
-              conversationId={activeConversation.id}
-              supported={Boolean(effectiveModelConfig?.supportsImageInput)}
-              onClose={next => {
-                setPickerKey(undefined)
-                if (next && next.conversationKey !== activeConversationKeyRef.current) {
-                  void window.codey.revokeObservation(next.id)
-                  return
-                }
-                if (!next && observation) return
-                setGrant(next)
-                setError(next ? '' : t('observationDenied'))
-              }}
-            />
-          )}
-          {observation && <ObservationBar grant={observation} status={observationStatus}
-            reselect={interactionLocked ? undefined : () => setPickerKey(activeConversationKey)}
-            stop={() => setGrant(undefined)} />}
-          {notepad && notepad.key === activeConversationKey && activeProject && activeConversation && !observation && !interactionLocked && (
-            <NotepadPreflightDialog key={`${notepad.mode}:${notepad.key}`} mode={notepad.mode} projectId={activeProject.id} conversationId={activeConversation.id}
-              onClose={() => setNotepad(undefined)} />
-          )}
-          {externalEditorKey === activeConversationKey && activeProject && activeConversation && !observation && !interactionLocked && (
-            <ExternalEditorDialog key={`external-editor:${externalEditorKey}`} projectId={activeProject.id} conversationId={activeConversation.id}
-              onClose={() => setExternalEditorKey(undefined)} />
-          )}
-          {practiceKey && practiceKey === activeConversationKey && activeProject && activeConversation && !observation && !interactionLocked && (
-            <ControlPracticeDialog key={`practice:${practiceKey}`} projectId={activeProject.id} conversationId={activeConversation.id}
-              onClose={() => setPracticeKey(undefined)} />
-          )}
           <Composer
-            onExternalEditor={window.codey.windowObservationSupported && !observation && !activeQueue.length
-              ? () => setExternalEditorKey(activeConversationKey) : undefined}
-            onPreflight={window.codey.windowObservationSupported && !observation && !activeQueue.length
-              ? mode => setNotepad({ key: activeConversationKey, mode }) : undefined}
-            onPractice={window.codey.windowObservationSupported && !observation && !activeQueue.length
-              ? () => setPracticeKey(activeConversationKey) : undefined}
-            onObserve={window.codey.windowObservationSupported && !observation && !activeQueue.length
-              ? () => setPickerKey(activeConversationKey) : undefined}
             key={activeConversationKey || 'no-conversation'}
             canSend={canSend}
             supportsImageInput={effectiveModelConfig?.supportsImageInput ?? false}
@@ -1874,7 +1802,7 @@ export function App(): React.JSX.Element {
             interactionLocked={interactionLocked && !conversationWorking}
             networkAccessEnabled={config.networkAccessEnabled}
             computerUseEnabled={computerUseEnabled}
-            computerUseAvailable={computerUseAvailable && !observation}
+            computerUseAvailable={computerUseAvailable}
             onComputerUseChange={(enabled) => {
               if (!activeConversationKey) return
               setComputerUseSettings(current => ({ ...current, [activeConversationKey]: enabled }))

@@ -4,13 +4,10 @@ import { fileURLToPath } from 'node:url'
 const project = fileURLToPath(new URL('../', import.meta.url))
 // Keep this list focused on user flows. The full suite remains available via pnpm test.
 const suites = [
-  'src/main/computer-use-coordinator.test.ts',
-  'src/main/external-control-session.test.ts',
-  'src/main/external-editor-control.test.ts',
-  'src/main/windows-external-control.test.ts',
-  'src/main/control-practice.test.ts',
-  'src/main/notepad-preflight.test.ts',
-  'src/main/windows-preflight.test.ts',
+  'tests/computer-use-provider.test.ts',
+  'tests/windows-computer-use-desktop.test.ts',
+  'tests/computer-use-agent.test.ts',
+  'tests/computer-use-overlay.test.ts',
   'tests/workspace.test.ts',
   'tests/workspace-immediate.test.ts',
   'tests/workspace-pagination.test.ts',
@@ -38,7 +35,7 @@ const suites = [
 const steps = [
   ['Renderer fixture typecheck', ['node_modules/typescript/bin/tsc', '-p', 'tests/renderer/tsconfig.json', '--pretty', 'false']],
   ['Main-process regressions', ['node_modules/vitest/vitest.mjs', 'run', ...suites]],
-  ['Isolated control practice in Chromium', ['scripts/test-control-practice.mjs']],
+  ['Computer Use composer in Chromium', ['scripts/test-computer-use-composer.mjs']],
   ['Analytics in Chromium', ['scripts/test-analytics.mjs']],
   ['Settings in Chromium', ['scripts/test-settings.mjs']],
   ['Conversation rendering in Chromium', ['scripts/test-conversation-rendering.mjs']],

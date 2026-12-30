@@ -14,7 +14,7 @@ import { registerParallelAgentsWindow } from './parallel-agents-window'
 import { registerExternalLinkNavigation } from './external-link-navigation'
 import { captureCodeReadSnapshots, getCodeReadSnapshot } from './code-reading'
 import { getConversationNavigation } from './workspace'
-import { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, net, powerSaveBlocker, shell, type Display, type NativeImage, type WebContents } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, Menu, net, powerSaveBlocker, shell, type Display, type NativeImage, type WebContents } from 'electron'
 import { performance } from 'node:perf_hooks'
 import { join } from 'node:path'
 import type {
@@ -58,7 +58,7 @@ import {
 } from '../shared/development-progress'
 import { buildAgentContext, develop, createAgentSystemMessage } from './agent'
 import { turnDiagnostics } from '../shared/turn-diagnostics'
-import { observationModelMs, turnOutcome, turnTokenUsage } from '../shared/conversation-turn'
+import { turnOutcome, turnTokenUsage } from '../shared/conversation-turn'
 import { TaskRunJournal } from './task-run-journal'
 import { createDagToolProvider } from './dag-tool'
 import { createTodoToolProvider } from './todo-tool'
@@ -96,19 +96,8 @@ import {
 import { log } from './logger'
 import { BridgeHandoverService } from './bridge'
 import { getFrontendServer, onFrontendServerEnded, stopAllFrontendServers } from './frontend-runtime'
-import { ObservationUnavailableError, WindowObserver, type Observe } from './window-observer'
-import { NotepadPreflight } from './notepad-preflight'
-import { windowsPreflight } from './windows-preflight'
-import { ExternalEditorControl } from './external-editor-control'
-import { windowsExternalControlAdapter } from './windows-external-native'
-import { ControlPractice } from './control-practice'
-import type { NotepadMode } from '../shared/notepad-preflight'
-import type { PracticeMode } from '../shared/control-practice'
-import { windowsObservation } from './windows-observation'
 import { ComputerUseToolProvider } from './computer-use-provider'
 import { computerUseOverlay } from './computer-use-overlay'
-import { ComputerUseTaskControl, ComputerUseTaskError, toComputerUseResult, windowsComputerUseAdapter } from './computer-use-task'
-import type { ComputerUseResult } from '../shared/computer-use-task'
 import { captureDisplay, copyImageToClipboard, createImageAttachment, cropScreenshot } from './screenshot'
 import { closeAllPreviewWindows, closePreviewWindow, openPreviewWindow } from './preview-window'
 import { createModelConfigSnapshot, isValidModelTargetId, resolveConversationModel, resolveAuditModelTarget } from './model-config'
@@ -208,44 +197,6 @@ type PendingScreenshot = {
 const pendingScreenshots = new Map<string, PendingScreenshot>()
 onFrontendServerEnded(closePreviewWindow)
 let mainWindow: BrowserWindow | null = null
-const observer = new WindowObserver(windowsObservation)
-const practiceShortcut = 'Control+Alt+F8'
-const controlHost = {
-  focused: () => Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isFocused() && !mainWindow.isMinimized()),
-  registerStop: (stop: () => void) => globalShortcut.register(practiceShortcut, stop),
-  unregisterStop: () => globalShortcut.unregister(practiceShortcut),
-}
-const preflight = new NotepadPreflight(windowsPreflight, {
-  ...controlHost,
-  send: (id, state) => {
-    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
-      mainWindow.webContents.send('preflight:progress', id, state)
-    }
-  },
-})
-const externalEditor = new ExternalEditorControl(() => windowsObservation.list(), windowsExternalControlAdapter, {
-  ...controlHost,
-  send: (id, state) => {
-    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
-      mainWindow.webContents.send('external-editor:progress', id, state)
-    }
-  },
-})
-const computerUse = new ComputerUseTaskControl(windowsComputerUseAdapter, {
-  registerStop: controlHost.registerStop,
-  unregisterStop: controlHost.unregisterStop,
-}, error => log.error('computer-use.task.failed', { operation: 'run', error }))
-function controlActive(key?: string): boolean {
-  return practice.active(key) || preflight.active(key) || externalEditor.active(key) || computerUse.active(key)
-}
-const practice = new ControlPractice({
-  ...controlHost,
-  send: event => {
-    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
-      mainWindow.webContents.send('practice:event', event)
-    }
-  },
-})
 
 function requireMainFrame(event: Electron.IpcMainInvokeEvent): void {
   if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents ||
@@ -344,14 +295,14 @@ let modelConfigurationSaving = false
 
 function ensureIdle(projectId: string, conversationId: string): void {
   if (modelConfigurationSaving) throw new Error('Model configuration is being saved')
-  if (controlActive(conversationKey(projectId, conversationId)) || getConversationState(projectId, conversationId) !== 'idle') {
+  if (getConversationState(projectId, conversationId) !== 'idle') {
     throw new Error('The conversation must be idle')
   }
 }
 
 function ensureAllIdle(): void {
   if (modelConfigurationSaving) throw new Error('Model configuration is being saved')
-  if (controlActive() || [...conversationStates.values()].some((state) => state !== 'idle')) {
+  if ([...conversationStates.values()].some((state) => state !== 'idle')) {
     throw new Error('Context settings cannot be changed during a conversation round or debug operation')
   }
 }
@@ -359,7 +310,7 @@ function ensureAllIdle(): void {
 function ensureProjectIdle(projectId: string): void {
   if (modelConfigurationSaving) throw new Error('Model configuration is being saved')
   const busy = [...conversationStates.entries()].some(([key, state]) => key.startsWith(`${projectId}:`) && state !== 'idle')
-  if (busy || practice.activeInProject(projectId) || preflight.activeInProject(projectId) || externalEditor.activeInProject(projectId)) throw new Error('The project must be idle')
+  if (busy) throw new Error('The project must be idle')
 }
 
 
@@ -787,7 +738,6 @@ async function developProject(
   onProjectUpdated?: (project: Project) => void,
   traceId: string = randomUUID(),
   continueFromMessageId?: string,
-  observe?: Observe,
   computerUseEnabled = false,
 ): Promise<DevelopmentResult> {
   const totalStartedAt = performance.now()
@@ -814,8 +764,8 @@ async function developProject(
     project.skillSelection,
     conversation.skillSelection,
   )
-  const enabledSkills = observe ? [] : await getInstalledSkillsByIds(effectiveSkillIds)
-  const enabledKnowledgeBases = observe ? [] : await getKnowledgeBasesByIds(resolveKnowledgeBaseSelection(
+  const enabledSkills = await getInstalledSkillsByIds(effectiveSkillIds)
+  const enabledKnowledgeBases = await getKnowledgeBasesByIds(resolveKnowledgeBaseSelection(
     appConfig.defaultKnowledgeBaseIds,
     project.knowledgeBaseSelection,
     conversation.knowledgeBaseSelection,
@@ -870,7 +820,7 @@ async function developProject(
   const runId = randomUUID()
   const continuedFromRunId = parent?.runId
   const taskId = parent?.type === 'run-started' ? parent.taskId : runId
-  const useDesktop = Boolean(computerUseEnabled && !observe && process.platform === 'win32' && modelConfig.supportsImageInput)
+  const useDesktop = Boolean(computerUseEnabled && process.platform === 'win32' && modelConfig.supportsImageInput)
   const userMessageId = randomUUID()
   const currentUserMessage = {
     id: userMessageId,
@@ -928,7 +878,7 @@ async function developProject(
   })
   const agent = kernel.root
   const { agentId } = agent
-  const commandRuntime: CommandExecutorRuntime | undefined = !observe && appConfig.developerMode
+  const commandRuntime: CommandExecutorRuntime | undefined = appConfig.developerMode
     ? {
         conversationId,
         signal: agent.signal,
@@ -982,7 +932,7 @@ async function developProject(
       .then(() => recordPerformanceTrace({ traceId, scope: 'main', phase: 'context-persist', projectId, conversationId, durationMs: performance.now() - contextPersistStartedAt }))
       .catch((error) => log.warn('context.latest-user.persist.failed', error))
     recordPerformanceTrace({ traceId, scope: 'main', phase: 'context-persist-enqueue', projectId, conversationId })
-    const mcpProvider = observe ? undefined : await createMcpToolProvider(
+    const mcpProvider = await createMcpToolProvider(
       appConfig.mcpServers,
       project.folders[0]?.path,
       agent.signal,
@@ -1017,7 +967,7 @@ async function developProject(
           conversationId,
           projectId,
           traceId,
-          agent, parallelAgents, observe,
+          agent, parallelAgents,
           latestUserMessageId: userMessageId,
           lastUsedModelId: conversation.lastUsedModelId,
           allowCustomStrategy,
@@ -1088,16 +1038,14 @@ async function developProject(
     } catch (error) {
       log.warn('context.debug.persist.failed', error)
     }
-    const outcome = turnOutcome(result.stopped, result.error, result.observationPaused)
+    const outcome = turnOutcome(result.stopped, result.error)
     const events = journal.all()
-    const observationPaused = outcome.result === 'observationPaused'
     const turn: ConversationTurnRecord = {
       runId, taskId, continuedFromRunId,
       startedAt,
       endedAt: Date.now(),
       ...outcome,
-      observation: result.observation && { ...result.observation, modelMs: observationModelMs(events, runId) },
-      tokenUsage: turnTokenUsage(events, runId, observationPaused),
+      tokenUsage: turnTokenUsage(events, runId),
     }
     const finalSnapshot = {
       version: 1 as const, runId, userMessageId, updatedAt: turn.endedAt!, revision: 0,
@@ -1112,10 +1060,8 @@ async function developProject(
     const status = outcome.result === 'other' || outcome.result === 'timeout' ? 'failed' : outcome.result
     await journal.append(runId, { type: 'run-finished', agentId, status, error: result.error })
     await removeRunSnapshot(checkpointPath).catch((error) => log.warn('conversation.checkpoint.cleanup-failed', error))
-    if (!observe) {
-      for (const message of snapshotMessages(finalSnapshot)) {
-        if (message.content) await captureCodeReadSnapshots(project, conversationId, message.id, message.content)
-      }
+    for (const message of snapshotMessages(finalSnapshot)) {
+      if (message.content) await captureCodeReadSnapshots(project, conversationId, message.id, message.content)
     }
     recordPerformanceTrace({
       traceId, scope: 'main', phase: 'develop-total', projectId, conversationId,
@@ -1139,7 +1085,7 @@ async function developProject(
         conversationId,
       })
     }
-    return { project, writtenFiles: result.writtenFiles, stopped: result.stopped, error: result.error, observationPaused }
+    return { project, writtenFiles: result.writtenFiles, stopped: result.stopped, error: result.error }
   } catch (error) {
     // A notification failure after persistence must not rewrite a completed run.
     if (!runFinished) {
@@ -1173,7 +1119,6 @@ async function developProject(
 async function processBridgeMessage(message: import('../shared/bridge').HandoverUserMessage): Promise<boolean> {
   if (modelConfigurationSaving || getConversationState(message.projectId, message.conversationId) !== 'idle') return false
   const key = conversationKey(message.projectId, message.conversationId)
-  if (controlActive(key) || observer.active(key)) return false
   const controller = new AbortController()
   const publishProject = (project: Project): void => {
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('project:updated', projectForRenderer(project))
@@ -1244,24 +1189,11 @@ function createMainWindow(): void {
   })
   registerExternalLinkNavigation(window.webContents)
   mainWindow = window
-  const revokeWindowAccess = (): void => {
-    observer.revoke()
-    practice.detach()
-    preflight.detach()
-    externalEditor.detach()
-    computerUse.detach()
-  }
-  window.on('blur', () => practice.interrupt())
-  window.webContents.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => {
-    if (mainFrame && !inPlace) revokeWindowAccess()
-  })
-  window.webContents.on('render-process-gone', revokeWindowAccess)
   notificationManager.setMainWindow(window)
   const webContentsId = window.webContents.id
   window.on('closed', () => {
     developmentProgressSubscriptions.delete(webContentsId)
     if (mainWindow === window) {
-      revokeWindowAccess()
       computerUseOverlay.dispose()
       mainWindow = null
     }
@@ -1785,103 +1717,6 @@ app.whenReady().then(async () => {
     ensureIdle(projectId, conversationId)
     return setConversationArchived(projectId, conversationId, archived).then(projectForRenderer)
   })
-  function requireControl(event: Electron.IpcMainInvokeEvent, projectId: string, conversationId: string): string {
-    requireMainFrame(event)
-    if (process.platform !== 'win32' || observer.authorized || controlActive() || !projectId || !conversationId) {
-      throw new Error('Control unavailable')
-    }
-    ensureIdle(projectId, conversationId)
-    return conversationKey(projectId, conversationId)
-  }
-  function requireComputerUseControl(projectId: string, conversationId: string): string {
-    if (process.platform !== 'win32' || observer.authorized || !projectId || !conversationId) {
-      throw new ComputerUseTaskError('unavailable')
-    }
-    if (controlActive() || modelConfigurationSaving || getConversationState(projectId, conversationId) !== 'idle') {
-      throw new ComputerUseTaskError('busy')
-    }
-    return conversationKey(projectId, conversationId)
-  }
-  async function invokeComputerUse<T>(operation: string, action: () => Promise<T>): Promise<ComputerUseResult<T>> {
-    return toComputerUseResult(action, error => log.error('computer-use.operation.failed', { operation, error }))
-  }
-  ipcMain.handle('preflight:list', (event, projectId: string, conversationId: string, mode: NotepadMode) =>
-    preflight.list(requireControl(event, projectId, conversationId), mode))
-  ipcMain.handle('preflight:start', (event, projectId: string, conversationId: string, id: string, mode: NotepadMode, text?: string) =>
-    preflight.start(requireControl(event, projectId, conversationId), id, mode, text))
-  ipcMain.handle('preflight:stop', (event, id: string) => {
-    requireMainFrame(event)
-    if (typeof id === 'string') preflight.stop(id)
-  })
-  ipcMain.handle('external-editor:list', (event, projectId: string, conversationId: string) =>
-    externalEditor.list(requireControl(event, projectId, conversationId)))
-  ipcMain.handle('external-editor:start', (event, projectId: string, conversationId: string, id: string, text: string) =>
-    externalEditor.start(requireControl(event, projectId, conversationId), id, text))
-  ipcMain.handle('external-editor:stop', (event, id: string) => {
-    requireMainFrame(event)
-    if (typeof id === 'string') externalEditor.stop(id)
-  })
-  ipcMain.handle('computer-use:list', (event, projectId: string, conversationId: string) => {
-    requireMainFrame(event)
-    return invokeComputerUse('list', () => computerUse.list(requireComputerUseControl(projectId, conversationId)))
-  })
-  ipcMain.handle('computer-use:create', async (event, projectId: string, conversationId: string, folderId: string, relativeDirectory: string, fixture: 'normal' | 'fault') => {
-    requireMainFrame(event)
-    return invokeComputerUse('create', async () => {
-      requireComputerUseControl(projectId, conversationId)
-      return computerUse.create(await getProjectLive(projectId, conversationId), conversationId, folderId, relativeDirectory, fixture)
-    })
-  })
-  ipcMain.handle('computer-use:open', (event, projectId: string, conversationId: string, taskId: string) => {
-    requireMainFrame(event)
-    return invokeComputerUse('open', () => {
-      requireComputerUseControl(projectId, conversationId)
-      return computerUse.open(projectId, conversationId, taskId)
-    })
-  })
-  ipcMain.handle('computer-use:run', (event, projectId: string, conversationId: string, taskId: string, choiceId: string) => {
-    requireMainFrame(event)
-    return invokeComputerUse('run', () => {
-      requireComputerUseControl(projectId, conversationId)
-      return computerUse.runTask(projectId, conversationId, taskId, choiceId)
-    })
-  })
-  ipcMain.handle('computer-use:stop', (event, taskId: string) => {
-    requireMainFrame(event)
-    if (typeof taskId === 'string') computerUse.stop(taskId)
-  })
-  ipcMain.handle('practice:authorize', (event, projectId: string, conversationId: string, mode: PracticeMode) => {
-    return practice.authorize(requireControl(event, projectId, conversationId), String(event.sender.id), mode)
-  })
-  ipcMain.handle('practice:ready', (event, id: string) => {
-    requireMainFrame(event)
-    void practice.ready(id, String(event.sender.id))
-  })
-  ipcMain.handle('practice:ack', (event, id: string, sequence: number, verified: boolean) => {
-    requireMainFrame(event)
-    practice.acknowledge(id, sequence, verified)
-  })
-  ipcMain.handle('practice:stop', (event, id: string, interrupted: boolean) => {
-    requireMainFrame(event)
-    practice.stop(id, interrupted ? 'interrupted' : 'stopped')
-  })
-  ipcMain.handle('practice:detach', (event, id: string) => {
-    requireMainFrame(event)
-    if (typeof id === 'string') practice.detach(id)
-  })
-  ipcMain.handle('observation:list', event => {
-    requireMainFrame(event)
-    return observer.list()
-  })
-  ipcMain.handle('observation:authorize', (event, projectId: string, conversationId: string, choice: string, replaceId?: string) => {
-    requireMainFrame(event)
-    if (controlActive() || getConversationState(projectId, conversationId) !== 'idle') throw new Error('Conversation busy')
-    return observer.authorize(conversationKey(projectId, conversationId), choice, replaceId)
-  })
-  ipcMain.handle('observation:revoke', (event, id: string) => {
-    requireMainFrame(event)
-    if (typeof id === 'string') observer.revoke(id)
-  })
   ipcMain.handle('clipboard:screenshot', async (_event, hideWindow: boolean) => {
     if (!mainWindow || mainWindow.isDestroyed()) throw new Error('Main window is unavailable')
     const captured = await captureDisplay(mainWindow, hideWindow)
@@ -1916,34 +1751,15 @@ app.whenReady().then(async () => {
   })
 
   ipcMain.handle('conversations:runtime-states', () => Object.fromEntries(conversationStates))
-  ipcMain.handle('development:send', async (event, projectId: string, conversationId: string, content: string, images: ImageAttachment[] = [], attachments: MediaAttachment[] = [], traceId?: string, continueFromMessageId?: string, observationId?: string, computerUseEnabled = false) => {
-    if (modelConfigurationSaving || controlActive(conversationKey(projectId, conversationId)) || getConversationState(projectId, conversationId) !== 'idle') {
+  ipcMain.handle('development:send', async (event, projectId: string, conversationId: string, content: string, images: ImageAttachment[] = [], attachments: MediaAttachment[] = [], traceId?: string, continueFromMessageId?: string, computerUseEnabled = false) => {
+    if (modelConfigurationSaving || getConversationState(projectId, conversationId) !== 'idle') {
       return { writtenFiles: [], error: 'A conversation round or debug operation is already running' }
     }
     const key = conversationKey(projectId, conversationId)
     if (typeof computerUseEnabled !== 'boolean') return { writtenFiles: [], error: 'Invalid Computer Use setting' }
-    if (observationId !== undefined || observer.active(key) || computerUseEnabled) requireMainFrame(event)
-    const binding = observationId ? observer.bind(key, observationId) : undefined
-    if ((observationId !== undefined || observer.active(key)) && !binding) {
-      return { writtenFiles: [], error: '请重新授权观察窗口 / Window authorization required' }
-    }
+    if (computerUseEnabled) requireMainFrame(event)
     const controller = new AbortController()
-    const signal = binding ? AbortSignal.any([controller.signal, binding.signal]) : controller.signal
-    const observe: Observe | undefined = binding && (async turn => {
-      try {
-        const result = await binding.read(turn)
-        if (!event.sender.isDestroyed()) event.sender.send('observation:status', {
-          id: observationId, unavailable: false, title: result.title, hasControls: Boolean(result.controls), capturedAt: Date.now(),
-        })
-        return result
-      } catch (error) {
-        turn.throwIfAborted()
-        binding.signal.throwIfAborted()
-        if (!(error instanceof ObservationUnavailableError)) throw error
-        if (!event.sender.isDestroyed()) event.sender.send('observation:status', { id: observationId, unavailable: true })
-        throw error
-      }
-    })
+    const signal = controller.signal
     const startedAt = Date.now()
     conversationControllers.set(key, controller)
     publishDevelopmentProgress(event.sender, projectId, conversationId, { type: 'reset' })
@@ -1953,8 +1769,8 @@ app.whenReady().then(async () => {
         publishDevelopmentProgress(event.sender, projectId, conversationId, update)
       }, signal, startedAt, (project) => {
         if (!event.sender.isDestroyed()) event.sender.send('project:updated', projectForRenderer(project))
-      }, traceId, continueFromMessageId, observe, computerUseEnabled)
-      if (!result.error && !result.stopped && !result.observationPaused) {
+      }, traceId, continueFromMessageId, computerUseEnabled)
+      if (!result.error && !result.stopped) {
         void bridgeHandover.sync(getProjects).catch((error) => log.warn('bridge.sync.failed', error))
       }
       return { ...result, project: result.project ? projectForRenderer(result.project) : undefined }
@@ -2026,8 +1842,6 @@ let frontendShutdownStarted = false
 app.on('will-quit', (event) => {
   if (frontendShutdownStarted) return
   frontendShutdownStarted = true
-  practice.interrupt()
-  preflight.detach()
   event.preventDefault()
   closeAllPendingScreenshots()
   closeAllPreviewWindows()

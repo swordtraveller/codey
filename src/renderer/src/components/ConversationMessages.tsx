@@ -13,7 +13,7 @@ import type {
 import { getDevelopmentProgress, subscribeDevelopmentProgress } from '../development-progress-store'
 import { ConversationHistory } from '../ConversationHistory'
 import { conversationHistoryRows, conversationLiveRows, mergeConversationRows, type ConversationRenderRow } from '../conversation-render-rows'
-import { formatTurnStatus, observationDetails } from '../turn-status'
+import { formatTurnStatus } from '../turn-status'
 import type { ConversationTurn } from '../hooks/useConversationRuntime'
 import { CodeReadMarkdown } from './CodeReadMarkdown'
 import { LazyDetails } from './LazyDetails'
@@ -89,7 +89,6 @@ function formatTurnForCopy(
     `# turn.tokens: ${exactUsage}`,
     `# turn.duration: ${duration}`,
     `# turn.result: ${result}`,
-    ...(turn.observation ? [`# turn.observation: ${JSON.stringify(turn.observation)}`] : []),
     ...(diagnostics?.header ?? []),
     ...(errorDetails ? [`# turn.error: ${errorDetails}`] : []),
     '',
@@ -166,7 +165,7 @@ function ConversationStopwatch({ turn }: { turn: ConversationTurnRecord }): Reac
 
   const { summary, exactUsage, errorDetails } = formatTurnStatus(turn, t)
   const label = <span title={exactUsage}>{summary}</span>
-  const details = [observationDetails(turn, t), errorDetails].filter(Boolean).join('\n')
+  const details = errorDetails
   return details ? (
     <LazyDetails className="turn-stopwatch" stateKey="turn-error" summary={label}>
       {() => <pre>{details}</pre>}

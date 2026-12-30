@@ -33,9 +33,7 @@ export function ComputerUseStatusBar({ turn, active }: ComputerUseStatusBarProps
       ? t('computerUseStatusCompleted')
       : result === 'stopped'
         ? t('computerUseStatusStopped')
-        : result === 'observationPaused'
-          ? t('computerUseStatusPaused')
-          : t('computerUseStatusFailed')
+        : t('computerUseStatusFailed')
   const statusClass = result === 'running' ? 'running' : result === 'normal' ? 'completed' : 'failed'
 
   return (

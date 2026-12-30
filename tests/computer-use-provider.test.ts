@@ -23,6 +23,7 @@ class FakeDesktop implements ComputerUseDesktop {
   calls: ComputerUseDesktopRequest[] = []
   observeCount = 0
   failObserveAt?: number
+  controls = 'Window: Test window'
 
   async request<T>(request: ComputerUseDesktopRequest, _signal: AbortSignal): Promise<T> {
     this.calls.push(request)
@@ -32,7 +33,7 @@ class FakeDesktop implements ComputerUseDesktop {
       return {
         target,
         title: target.title,
-        controls: 'Window: Test window',
+        controls: this.controls,
         png: 'AA==',
         screenshotWidth: 100,
         screenshotHeight: 80,
@@ -148,11 +149,36 @@ describe('ComputerUseToolProvider', () => {
     expect(desktop.calls.filter(request => request.operation === 'click')).toHaveLength(1)
   })
 
-  it('does not report a successful action when the post-action observation fails', async () => {
+  it('sends each editing action once to the same window and exposes fresh editor contents', async () => {
+    const signal = new AbortController().signal
+    const edits = [
+      { operation: 'type', args: { text: '甲' }, before: '' },
+      { operation: 'key', args: { key: 'Enter' }, before: '甲' },
+      { operation: 'type', args: { text: '第二行 42' }, before: '甲\n' },
+      { operation: 'hotkey', args: { keys: ['Shift', 'ArrowLeft'] }, before: '甲\n第二行 42' },
+      { operation: 'type', args: { text: '三' }, before: '甲\n第二行 42' },
+    ]
+    for (const { operation, args, before } of edits) {
+      desktop.controls = `Edit: ${before}`
+      expect((await provider.prepare(signal)).controls).toBe(desktop.controls)
+      await provider.execute(call(`computer_${operation}`, { target_id: target.key, ...args }), signal)
+      expect(desktop.calls.at(-1)).toMatchObject({ operation: 'observe', targetId: target.key })
+    }
+    desktop.controls = 'Edit: 甲\n第二行 4三'
+    expect((await provider.prepare(signal)).controls).toBe(desktop.controls)
+    expect(desktop.calls.filter(request => request.operation !== 'observe')).toEqual(
+      edits.map(({ operation, args }) => ({ operation, targetId: target.key, hostPids: [42], ...args })),
+    )
+  })
+
+  it('does not replay input or send another key after the post-action observation fails', async () => {
     desktop.failObserveAt = 2
     await provider.prepare(new AbortController().signal)
     await expect(provider.execute(call('computer_type', { target_id: target.key, text: 'hello' }), new AbortController().signal))
       .rejects.toThrow('capture unavailable')
+    await expect(provider.execute(call('computer_key', { target_id: target.key, key: 'Enter' })))
+      .rejects.toThrow('one Computer Use tool per model request')
+    expect(desktop.calls.map(request => request.operation)).toEqual(['observe', 'type', 'observe'])
   })
 
   it('enforces text, drag, and wait limits and responds to cancellation', async () => {

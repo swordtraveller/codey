@@ -6,15 +6,10 @@ import { resolve, join } from 'node:path'
 import electron from 'electron'
 
 const project = fileURLToPath(new URL('../', import.meta.url))
-const output = resolve(project, '.agent_tmp/control-practice-test')
+const output = resolve(project, '.agent_tmp/computer-use-composer-test')
 await build({
   define: { 'process.env.NODE_ENV': JSON.stringify('development') },
-  configFile: false, root: join(project, 'tests/renderer/control-practice'), base: './', plugins: [react(), {
-    // Run the actual main-process state machine inside this isolated renderer.
-    name: 'fixture-uuid', enforce: 'pre',
-    resolveId(id) { if (id === 'node:crypto') return '\0fixture-uuid' },
-    load(id) { if (id === '\0fixture-uuid') return 'export const randomUUID = () => crypto.randomUUID()' },
-  }],
+  configFile: false, root: join(project, 'tests/renderer/computer-use-composer'), base: './', plugins: [react()],
   build: { outDir: output, emptyOutDir: false, minify: false, target: 'esnext' },
 })
 const env = { ...process.env }

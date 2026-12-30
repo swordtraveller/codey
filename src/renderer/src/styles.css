@@ -1218,55 +1218,6 @@ h1 {
   font-size: 18px;
 }
 
-.observation-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 10px;
-  width: min(calc(100% - 64px), 760px);
-  margin: 0 auto 8px;
-  padding: 6px 10px;
-  background: #edf6ff;
-  border: 1px solid #b4d6fa;
-  border-radius: 8px;
-  color: #174977;
-  font-size: 12px;
-}
-
-.observation-bar bdi {
-  flex: 1 1 140px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.practice-pad {
-  box-sizing: border-box;
-  width: 100%;
-  resize: none;
-  border: 1px solid #999;
-  border-radius: 4px;
-  padding: 8px;
-  font: 15px/1.35 monospace;
-}
-
-.notepad-insert-field {
-  display: grid;
-  gap: 6px;
-}
-
-.notepad-insert-field small {
-  color: #555;
-}
-
-.observation-select {
-  width: 100%;
-  min-width: 0;
-  padding: 8px;
-  border: 1px solid #999;
-  border-radius: 4px;
-}
-
 .composer-error {
   width: min(calc(100% - 64px), 760px);
   margin: 0 auto 8px;
@@ -3156,22 +3107,6 @@ h1 {
 
 .parallel-agent-state-running .parallel-agent-status, .parallel-agent-status.parallel-agent-state-running { color: #2868a9; }
 .parallel-agent-state-pending .parallel-agent-status, .parallel-agent-status.parallel-agent-state-pending { color: #777; }
-
-.computer-use-dialog-surface.fui-DialogSurface { width: min(920px, calc(100vw - 48px)); max-width: none; }
-.computer-use-dialog { min-width: min(640px, 80vw); max-height: min(78vh, 760px); overflow: auto; }
-.computer-use-dialog label { display: grid; gap: 6px; }
-.computer-use-actions { display: flex; flex-wrap: wrap; gap: 8px; }
-.computer-use-task-summary { display: grid; gap: 4px; padding: 10px 12px; border: 1px solid #d4dfed; border-radius: 8px; background: #f6f8fd; }
-.computer-use-error { color: #bc2f32; font-weight: 600; }
-.computer-use-notice { color: #704b00; font-weight: 600; padding: 10px 12px; border: 1px solid #e6c574; border-radius: 8px; background: #fff8e6; }
-.computer-use-evidence { border-top: 1px solid #d4dfed; padding-top: 14px; }
-.computer-use-evidence h3 { margin: 0 0 8px; }
-.computer-use-evidence-images { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
-.computer-use-evidence-images figure { margin: 0; }
-.computer-use-evidence-images img { display: block; width: 100%; max-height: 280px; object-fit: contain; border: 1px solid #d4dfed; border-radius: 8px; background: #111; }
-.computer-use-evidence-images figcaption { font-weight: 600; margin-bottom: 5px; }
-.computer-use-events { margin: 12px 0 0; padding-left: 24px; }
-@media (max-width: 720px) { .computer-use-evidence-images { grid-template-columns: 1fr; } .computer-use-dialog { min-width: 0; } }
 
 .computer-use-status-bar {
   display: flex;

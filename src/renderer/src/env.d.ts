@@ -1,8 +1,3 @@
-import type { NotepadMode, PreflightProgress, PreflightResult } from '../../shared/notepad-preflight'
-import type { ExternalEditorProgress, ExternalEditorResult } from '../../shared/external-editor'
-import type { ComputerUseBridge } from '../../shared/computer-use-task'
-import type { PracticeEvent, PracticeMode } from '../../shared/control-practice'
-import type { ObservationStatus, WindowChoice } from '../../shared/observation'
 import type { UsageAnalytics, UsageAnalyticsQuery } from '../../shared/usage-analytics'
 import type { MessageNavigationEntry, MessageNavigationTarget } from '../../shared/message-navigation'
 import type { CodeReadViewerData } from '../../shared/code-reading'
@@ -185,33 +180,9 @@ declare global {
         attachments?: MediaAttachment[],
         traceId?: string,
         continueFromMessageId?: string,
-        observationId?: string,
         computerUseEnabled?: boolean,
       ): Promise<DevelopmentResult>
-      listNotepads(projectId: string, conversationId: string, mode: NotepadMode): Promise<WindowChoice[]>
-      startPreflight(projectId: string, conversationId: string, id: string, mode: NotepadMode, text?: string): Promise<PreflightResult>
-      stopPreflight(id: string): Promise<void>
-      onPreflightProgress(listener: (id: string, state: PreflightProgress) => void): () => void
-      listComputerUseWindows: ComputerUseBridge['listComputerUseWindows']
-      createComputerUseFixture: ComputerUseBridge['createComputerUseFixture']
-      openComputerUseFixture: ComputerUseBridge['openComputerUseFixture']
-      runComputerUseTask: ComputerUseBridge['runComputerUseTask']
-      stopComputerUseTask: ComputerUseBridge['stopComputerUseTask']
-      listExternalEditorWindows(projectId: string, conversationId: string): Promise<WindowChoice[]>
-      startExternalEditorInsert(projectId: string, conversationId: string, choiceId: string, text: string): Promise<ExternalEditorResult>
-      stopExternalEditorInsert(id: string): Promise<void>
-      onExternalEditorProgress(listener: (id: string, state: ExternalEditorProgress) => void): () => void
-      authorizePractice(projectId: string, conversationId: string, mode: PracticeMode): Promise<string>
-      readyPractice(id: string): Promise<void>
-      acknowledgePractice(id: string, sequence: number, verified: boolean): Promise<void>
-      stopPractice(id: string, interrupted: boolean): Promise<void>
-      detachPractice(id: string): Promise<void>
-      onPracticeEvent(listener: (event: PracticeEvent) => void): () => void
-      windowObservationSupported: boolean
-      listObservationWindows(): Promise<WindowChoice[]>
-      authorizeObservation(projectId: string, conversationId: string, choice: string, replaceId?: string): Promise<string>
-      revokeObservation(id: string): Promise<void>
-      onObservationStatus(listener: (status: ObservationStatus) => void): () => void
+      computerUseSupported: boolean
       stopDevelopment(projectId: string, conversationId: string): Promise<boolean>
       subscribeDevelopmentProgress(
         projectId: string | null,
